@@ -1,9 +1,10 @@
 import logging
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from app.config import get_settings
 from app.logging_config import setup_logging
@@ -17,7 +18,9 @@ app = FastAPI(title=settings.app_name)
 
 
 @app.middleware("http")
-async def request_context(request: Request, call_next):
+async def request_context(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
     request_id = uuid.uuid4().hex
     request.state.request_id = request_id
     start = time.perf_counter()

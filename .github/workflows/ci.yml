@@ -16,4 +16,11 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       # uv reads the Python version from .python-version
       - run: uv sync --locked
-      - run: uv run pytest
+      - name: Lint
+        run: uv run ruff check
+      - name: Format check
+        run: uv run ruff format --check
+      - name: Type check
+        run: uv run mypy app
+      - name: Tests
+        run: uv run pytest
