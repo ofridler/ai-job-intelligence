@@ -12,6 +12,10 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     llm_api_key: SecretStr | None = None
     llm_model: str = "claude-haiku-5-5"
+    # SecretStr because the URL carries the password; matches docker-compose dev defaults.
+    database_url: SecretStr = SecretStr("postgresql://app:app@localhost:5432/job_intelligence")
+    embedding_api_key: SecretStr | None = None
+    embedding_model: str = "voyage-4-lite"
 
 
 @lru_cache

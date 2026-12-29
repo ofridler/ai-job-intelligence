@@ -33,3 +33,9 @@ class JobAnalysisOut(BaseModel):
     status: str
     requirements: JobRequirements
     meta: LLMCallMeta
+
+
+class JobIngestOut(BaseModel):
+    posting_id: int
+    chunk_count: int
+    meta: LLMCallMeta  # the extraction call; embedding calls are logged, not returned

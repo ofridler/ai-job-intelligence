@@ -4,7 +4,7 @@
 ai-job-intelligence will become a service that ingests job postings and uses LLMs to
 extract structure, compare postings and answer questions about the job market.
 
-Today: `GET /health` and `POST /jobs/analyze`. The analyze endpoint validates a posting,
+Today: `GET /health`, `POST /jobs/analyze` and `POST /jobs/ingest`. The analyze endpoint validates a posting,
 asks Claude (Haiku 5.5 by default) to extract its requirements, and returns them with
 call metadata: model, tokens, cost, latency and attempts.
 
@@ -36,22 +36,36 @@ call metadata: model, tokens, cost, latency and attempts.
   budget, hide the attempt count and cannot have their sleep injected for tests.
 - **Cost per call.** A pricing table in code turns token usage into `cost_usd`, logged on
   every call and returned in `meta`. Unknown models report `null` rather than a guess.
+- **Storage for RAG: Postgres + pgvector, plain SQL.** `POST /jobs/ingest` extracts and
+  normalizes requirements, chunks the description, embeds the chunks with Voyage
+  (`voyage-4-lite`, 1024 dims, `input_type="document"`; queries will use `"query"`) and
+  stores posting and chunks in one transaction. All upstream calls run before the
+  transaction, so a failure stores nothing. One database holds both the structured
+  fields and the vectors, so filters and similarity search can join. Schema is
+  `db/schema.sql` (idempotent, applied by `scripts/apply_schema.py`); no ORM or migration
+  tool until the schema starts changing. HNSW with cosine distance needs no training
+  step, unlike IVFFlat. Chunks are ~400 words with 50 overlapping, packed by paragraph:
+  most postings fit in one or two chunks. Embeddings sit behind an `EmbeddingsClient`
+  protocol, like the LLM; tests use fakes and an in-memory repository, and DB tests are
+  marked `integration` and skipped when no database is reachable (CI has none yet).
 - **CI gates.** GitHub Actions runs ruff check, ruff format --check, mypy (on `app/`,
   `disallow_untyped_defs`) and pytest on every push to main and every PR. Every change
   needs a passing test.
 
 ## What comes next
 1. **Richer extraction:** salary, location details and more fields, measured by evals.
-2. **RAG:** store postings with embeddings and answer questions grounded in them.
+2. **RAG retrieval:** search chunks with `embed_query` and answer questions grounded in
+   them; then a Postgres service in CI so integration tests run there.
 3. **Agent + MCP:** an agent that uses retrieval and analysis as tools, exposed over MCP.
 4. **Evals:** a labelled set of postings and automated checks on extraction quality,
    run in CI before model or prompt changes ship.
 
 ## Deliberately not built yet
-- **Database and persistence:** nothing needs storing until extraction exists.
+- **Connection pool, ORM, migration tool:** one connection per ingest is enough for now.
 - **Prompt caching, streaming, async LLM calls:** prompts are short and calls are
   one-shot; revisit with volume or longer prompts.
 - **Auth, rate limiting:** no external users yet.
-- **Docker and deployment:** runs locally and in CI; packaging comes with a real deploy target.
+- **App container and deployment:** Docker is only used for the local database;
+  packaging the app comes with a real deploy target.
 - **Background jobs, caching, metrics and tracing:** add when load or latency calls for them.
 - **App factory (`create_app()`):** a single module-level app is enough while tests share it.

@@ -8,10 +8,18 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
+from app.chunking import chunk_words
 from app.config import Settings, get_settings
+from app.embeddings import (
+    EmbeddingsClient,
+    EmbeddingsNotConfiguredError,
+    EmbeddingsRequestError,
+    VoyageEmbeddingsClient,
+)
 from app.llm import AnthropicLLMClient, LLMClient, LLMNotConfiguredError, LLMRequestError
 from app.logging_config import setup_logging
-from app.models import JobAnalysisOut, JobPostingIn
+from app.models import JobAnalysisOut, JobIngestOut, JobPostingIn
+from app.repository import PostgresPostingRepository, PostingRepository
 from app.skills import normalize_requirements
 
 settings = get_settings()
@@ -78,7 +86,19 @@ async def llm_request_error_handler(request: Request, exc: Exception) -> JSONRes
 
 app.add_exception_handler(Exception, unhandled_exception_handler)
 app.add_exception_handler(LLMNotConfiguredError, llm_not_configured_handler)
+
+
+async def embeddings_not_configured_handler(request: Request, exc: Exception) -> JSONResponse:
+    return _error_response(request, 503, "embeddings_not_configured")
+
+
+async def embeddings_request_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    return _error_response(request, 502, "embeddings_upstream_error")
+
+
 app.add_exception_handler(LLMRequestError, llm_request_error_handler)
+app.add_exception_handler(EmbeddingsNotConfiguredError, embeddings_not_configured_handler)
+app.add_exception_handler(EmbeddingsRequestError, embeddings_request_error_handler)
 
 
 @lru_cache
@@ -90,6 +110,23 @@ def get_llm_client(settings: Annotated[Settings, Depends(get_settings)]) -> LLMC
     if settings.llm_api_key is None or not settings.llm_api_key.get_secret_value():
         raise LLMNotConfiguredError("LLM API key is not configured")
     return _anthropic_client(settings.llm_api_key.get_secret_value(), settings.llm_model)
+
+
+@lru_cache
+def _voyage_client(api_key: str, model: str) -> VoyageEmbeddingsClient:
+    return VoyageEmbeddingsClient(api_key=api_key, model=model)
+
+
+def get_embeddings_client(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> EmbeddingsClient:
+    if settings.embedding_api_key is None or not settings.embedding_api_key.get_secret_value():
+        raise EmbeddingsNotConfiguredError("embeddings API key is not configured")
+    return _voyage_client(settings.embedding_api_key.get_secret_value(), settings.embedding_model)
+
+
+def get_repository(settings: Annotated[Settings, Depends(get_settings)]) -> PostingRepository:
+    return PostgresPostingRepository(settings.database_url.get_secret_value())
 
 
 @app.get("/health")
@@ -111,3 +148,20 @@ def analyze_job(
         requirements=normalize_requirements(extraction.requirements),
         meta=extraction.meta,
     )
+
+
+@app.post("/jobs/ingest", response_model=JobIngestOut, status_code=201)
+def ingest_job(
+    posting: JobPostingIn,
+    llm: Annotated[LLMClient, Depends(get_llm_client)],
+    embeddings: Annotated[EmbeddingsClient, Depends(get_embeddings_client)],
+    repository: Annotated[PostingRepository, Depends(get_repository)],
+) -> JobIngestOut:
+    # Every upstream call happens before the single DB transaction, so a failed
+    # extraction or embedding call leaves nothing half-stored.
+    extraction = llm.extract_job_requirements(posting.description)
+    requirements = normalize_requirements(extraction.requirements)
+    chunks = chunk_words(posting.description)
+    vectors = embeddings.embed_documents(chunks)
+    posting_id = repository.save_posting(posting, requirements, chunks, vectors)
+    return JobIngestOut(posting_id=posting_id, chunk_count=len(chunks), meta=extraction.meta)
