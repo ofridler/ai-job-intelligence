@@ -10,12 +10,14 @@ measures exactly what the service does.
 import argparse
 import json
 import logging
+import re
 import statistics
 import sys
 from dataclasses import asdict, dataclass, field
 
 from app.config import get_settings
 from app.llm import AnthropicLLMClient, LLMRequestError
+from app.skills import normalize_requirements
 
 MODELS = ["claude-haiku-5-5", "claude-sonnet-5-6"]
 
@@ -30,6 +32,8 @@ class Sample:
     expected_nice: list[str]
     expected_years: int | None
     expected_seniority: str | None
+    # Canonical required-skill names, for the stricter exact-match check.
+    expected_canonical: list[str] = field(default_factory=list)
 
 
 SAMPLES = [
@@ -54,6 +58,7 @@ SAMPLES = [
         expected_nice=["kafka", "terraform", "payment"],
         expected_years=5,
         expected_seniority="senior",
+        expected_canonical=["Go", "Python", "PostgreSQL", "Kubernetes", "REST"],
     ),
     Sample(
         name="b_messy_he",
@@ -77,6 +82,15 @@ SAMPLES = [
         expected_nice=["kafka", "airflow"],
         expected_years=4,
         expected_seniority="senior",
+        expected_canonical=[
+            "Python",
+            "FastAPI",
+            "Django",
+            "PostgreSQL",
+            "AWS",
+            "pytest",
+            "English",
+        ],  # fmt: skip
     ),
     Sample(
         name="c_vague",
@@ -113,6 +127,9 @@ class RunResult:
     error: str | None = None
     required_hits: str = ""
     nice_hits: str = ""
+    exact_hits: str = ""
+    hebrew_items: int = 0
+    compound_items: int = 0
 
 
 class _FailureCapture(logging.Handler):
@@ -125,6 +142,25 @@ class _FailureCapture(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         if record.getMessage() == "llm_call_failed":
             self.last = record
+
+
+_HEBREW = re.compile(r"[\u0590-\u05FF]")
+_COMPOUND = re.compile(r"\bor\b|\bאו\b|/", re.IGNORECASE)
+_SLASH_NAMES = {"ci/cd", "tcp/ip", "pl/sql"}
+
+
+def _is_compound(skill: str) -> bool:
+    """Alternatives in one item ("Go or Python", "FastAPI/Django") or a long phrase."""
+    if skill.lower() in _SLASH_NAMES:
+        return False
+    return bool(_COMPOUND.search(skill)) or len(skill.split()) > 3
+
+
+def _exact_hits(expected: list[str], extracted: list[str]) -> str:
+    if not expected:
+        return "-"
+    lowered = {s.lower() for s in extracted}
+    return f"{sum(e.lower() in lowered for e in expected)}/{len(expected)}"
 
 
 def _hits(expected: list[str], extracted: list[str]) -> str:
@@ -170,7 +206,9 @@ def run(repeats: int) -> list[RunResult]:
                         )
                     )
                     continue
-                req, meta = extraction.requirements, extraction.meta
+                # Same normalization the endpoint applies, so this measures API output.
+                req = normalize_requirements(extraction.requirements)
+                meta = extraction.meta
                 all_skills = req.required_skills + req.nice_to_have
                 results.append(
                     RunResult(
@@ -190,6 +228,9 @@ def run(repeats: int) -> list[RunResult]:
                         attempts=meta.attempts,
                         required_hits=_hits(sample.expected_required, all_skills),
                         nice_hits=_hits(sample.expected_nice, all_skills),
+                        exact_hits=_exact_hits(sample.expected_canonical, req.required_skills),
+                        hebrew_items=sum(bool(_HEBREW.search(x)) for x in all_skills),
+                        compound_items=sum(_is_compound(x) for x in all_skills),
                     )
                 )
     return results
@@ -201,7 +242,8 @@ def _fmt(value: object) -> str:
 
 def print_table(results: list[RunResult]) -> None:
     headers = [
-        "model", "posting", "run", "skills (req | nice)", "req hits", "nice hits",
+        "model", "posting", "run", "skills (req | nice)", "req hits", "nice hits", "exact",
+        "heb", "cmpd",
         "years", "seniority", "remote", "tokens in/out", "cost_usd", "latency_ms", "tries",
     ]  # fmt: skip
     rows = []
@@ -215,6 +257,7 @@ def print_table(results: list[RunResult]) -> None:
         rows.append(
             [
                 r.model, r.sample, str(r.run), skills, r.required_hits, r.nice_hits,
+                r.exact_hits, str(r.hebrew_items), str(r.compound_items),
                 _fmt(r.years), _fmt(r.seniority), _fmt(r.remote_policy), tokens,
                 _fmt(r.cost_usd), _fmt(r.latency_ms), _fmt(r.attempts),
             ]
@@ -239,7 +282,9 @@ def print_summary(results: list[RunResult]) -> None:
             f"total cost ${sum(costs):.6f}, "
             f"mean cost/call ${(sum(costs) / len(costs)) if costs else 0:.6f}, "
             f"median latency {statistics.median(latencies) if latencies else 0:.0f} ms, "
-            f"median output tokens {statistics.median(out_tokens) if out_tokens else 0:.0f}"
+            f"median output tokens {statistics.median(out_tokens) if out_tokens else 0:.0f}, "
+            f"Hebrew items {sum(r.hebrew_items for r in ok)}, "
+            f"compound items {sum(r.compound_items for r in ok)}"
         )
 
 

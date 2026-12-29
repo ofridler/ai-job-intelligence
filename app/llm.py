@@ -33,7 +33,16 @@ SYSTEM_PROMPT = (
     "ones in nice_to_have. Use null for years_experience, seniority or remote_policy "
     "when the posting does not say. seniority is a short label such as junior, mid, "
     "senior, lead or principal. remote_policy is a short label such as remote, hybrid "
-    "or onsite."
+    "or onsite.\n\n"
+    "Skill rules for required_skills and nice_to_have:\n"
+    "- One skill per item, a bare name with no qualifiers or explanations: "
+    "'PostgreSQL', not 'PostgreSQL in production'.\n"
+    "- Alternatives become separate items: 'Go or Python' becomes 'Go' and 'Python'.\n"
+    "- Write skill names in English with their canonical spelling, such as PostgreSQL, "
+    "Kubernetes, CI/CD. Translate requirement phrases in other languages, such as "
+    "Hebrew, to short English skill names: 'ניסיון בעבודה עם דוקר' becomes 'Docker'.\n"
+    "- Leave out generic filler that is not a specific skill, such as 'backend "
+    "development', 'teamwork' or 'passion for technology'."
 )
 # Only sent when the tool call is not forced (see RequestConfig).
 CALL_TOOL_INSTRUCTION = (

@@ -1,7 +1,8 @@
 from fastapi.testclient import TestClient
 
+from app.llm import LLMExtraction
 from app.main import app, get_llm_client
-from tests.conftest import FakeLLMClient
+from tests.conftest import FAKE_META, FAKE_REQUIREMENTS, FakeLLMClient
 from tests.sdk_stubs import make_client, make_message, status_error
 
 client = TestClient(app)
@@ -102,3 +103,27 @@ def test_analyze_transient_error_then_success_reports_attempts():
     assert meta["attempts"] == 2
     assert meta["model"] == "claude-haiku-5-5"
     assert meta["cost_usd"] == 0.0002
+
+
+def test_analyze_returns_normalized_skills():
+    messy = FAKE_REQUIREMENTS.model_copy(
+        update={
+            "required_skills": [" postgres", "PostgreSQL", "", "k8s", "Python"],
+            "nice_to_have": ["python", "ts", "  "],
+        }
+    )
+
+    class MessyFake(FakeLLMClient):
+        def extract_job_requirements(self, description):
+            return LLMExtraction(requirements=messy, meta=FAKE_META)
+
+    app.dependency_overrides[get_llm_client] = lambda: MessyFake()
+    response = client.post("/jobs/analyze", json=VALID_POSTING)
+    assert response.status_code == 200
+    requirements = response.json()["requirements"]
+    assert requirements["required_skills"] == ["PostgreSQL", "Kubernetes", "Python"]
+    assert requirements["nice_to_have"] == ["TypeScript"]
+    assert set(response.json()) == {
+        "title", "company", "location", "description_word_count", "status",
+        "requirements", "meta",
+    }  # fmt: skip

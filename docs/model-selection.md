@@ -92,3 +92,54 @@ The latency figures come from 9 calls per model, made from one machine on one da
 
 To reproduce: `uv run python -m scripts.compare_models --repeats 3 --json-out results.json`
 (this makes real, billed calls).
+
+## Update 2026-12-29: after skill normalization
+**What changed:**
+- The system prompt now has skill rules: one bare skill per item, alternatives split,
+  English canonical names, and no filler. Its Hebrew example is deliberately not taken
+  from any test posting.
+- `app/skills.py` post-processes every extraction: trim, drop empty items, apply 4
+  aliases, and de-duplicate ignoring case.
+
+I re-ran the same script, again 18 calls. It now scores the normalized output the
+endpoint returns.
+
+**Hebrew items and compound items, across all skill items in 9 runs per model:**
+- Haiku: before, 2 Hebrew and 16 compound out of 45 items. After, 0 and 0 out of 54.
+- Sonnet: before, 9 Hebrew and 21 compound out of 48 items. After, 0 and 0 out of 66.
+
+Compound means "X or Y", "X או Y", "X/Y" or a phrase longer than 3 words.
+
+**Did it fix the problems?**
+- **Language inconsistency: fixed.** No Hebrew items from either model. Haiku's 3 runs
+  on the Hebrew posting are now identical: "Python, FastAPI, Django, PostgreSQL, AWS,
+  AWS Lambda, Amazon S3, pytest, English", with Kafka and Airflow as nice-to-haves.
+  Sonnet returned the same list.
+- **Compound items: fixed.** "Go or Python" is now Go and Python, "FastAPI או Django" is
+  now FastAPI and Django, and qualifiers such as "in production, including query tuning"
+  are gone. All 7 canonical required skills match exactly on the Hebrew posting for both
+  models.
+
+**What's left:**
+- **"REST API design"** stays a 3-word item. Haiku writes it "REST API design" and
+  Sonnet writes it "REST API Design". This is the only exact-match miss (4/5 on
+  posting a) for both models. Adding a "REST API" alias, or one more prompt example,
+  would close it.
+- **The models now differ on posting (a):**
+  - Sonnet turns qualifiers into extra items: "Query Tuning", "Event Streaming",
+    "Payments", "Fintech".
+  - Haiku drops "Payments or fintech background" entirely, treating it as domain
+    background rather than a skill.
+  - Neither reading is clearly wrong. If domain experience should count, the prompt needs
+    to say so.
+- **Generic filler:** Sonnet's "backend development" item is gone.
+
+**Cost and latency:** the longer prompt adds about 245 input tokens per call.
+- Haiku: $0.000194 → $0.000214 per call, 10% more.
+- Sonnet: $0.003931 → $0.004390, 12% more.
+- Sonnet now costs 20.5× Haiku per call and is 1.65× slower at the median (1729 ms
+  against 1051 ms).
+
+**Recommendation unchanged:** keep Haiku 5.5. Normalization removed the one consistency
+advantage Sonnet had. Both models now give the same matchable skills on the Hebrew and
+vague postings, and Sonnet still costs about 20× as much.

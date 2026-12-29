@@ -252,3 +252,13 @@ def test_text_reply_without_tool_call_is_an_error():
     with pytest.raises(LLMRequestError):
         llm.extract_job_requirements(DESCRIPTION)
     assert len(stub.messages.calls) == 1
+
+
+def test_system_prompt_carries_skill_rules():
+    llm, stub, _ = make_client([make_message()])
+    llm.extract_job_requirements(DESCRIPTION)
+    system = stub.messages.calls[0]["system"]
+    assert "One skill per item" in system
+    assert "'Go or Python' becomes 'Go' and 'Python'" in system
+    assert "in English" in system
+    assert "generic filler" in system

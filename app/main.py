@@ -12,6 +12,7 @@ from app.config import Settings, get_settings
 from app.llm import AnthropicLLMClient, LLMClient, LLMNotConfiguredError, LLMRequestError
 from app.logging_config import setup_logging
 from app.models import JobAnalysisOut, JobPostingIn
+from app.skills import normalize_requirements
 
 settings = get_settings()
 setup_logging(settings.log_level)
@@ -107,6 +108,6 @@ def analyze_job(
         location=posting.location,
         description_word_count=len(posting.description.split()),
         status="received",
-        requirements=extraction.requirements,
+        requirements=normalize_requirements(extraction.requirements),
         meta=extraction.meta,
     )
