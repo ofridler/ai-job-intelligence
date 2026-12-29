@@ -8,9 +8,18 @@ class JobPostingIn(BaseModel):
     description: str = Field(min_length=50)
 
 
+class JobRequirements(BaseModel):
+    required_skills: list[str]
+    nice_to_have: list[str]
+    years_experience: int | None
+    seniority: str | None
+    remote_policy: str | None
+
+
 class JobAnalysisOut(BaseModel):
     title: str
     company: str
     location: str | None
     description_word_count: int
     status: str
+    requirements: JobRequirements

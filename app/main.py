@@ -2,11 +2,14 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from functools import lru_cache
+from typing import Annotated
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-from app.config import get_settings
+from app.config import Settings, get_settings
+from app.llm import AnthropicLLMClient, LLMClient, LLMNotConfiguredError, LLMRequestError
 from app.logging_config import setup_logging
 from app.models import JobAnalysisOut, JobPostingIn
 
@@ -59,7 +62,33 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     )
 
 
+def _error_response(request: Request, status_code: int, error: str) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", None)
+    return JSONResponse(status_code=status_code, content={"error": error, "request_id": request_id})
+
+
+async def llm_not_configured_handler(request: Request, exc: Exception) -> JSONResponse:
+    return _error_response(request, 503, "llm_not_configured")
+
+
+async def llm_request_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    return _error_response(request, 502, "llm_upstream_error")
+
+
 app.add_exception_handler(Exception, unhandled_exception_handler)
+app.add_exception_handler(LLMNotConfiguredError, llm_not_configured_handler)
+app.add_exception_handler(LLMRequestError, llm_request_error_handler)
+
+
+@lru_cache
+def _anthropic_client(api_key: str, model: str) -> AnthropicLLMClient:
+    return AnthropicLLMClient(api_key=api_key, model=model)
+
+
+def get_llm_client(settings: Annotated[Settings, Depends(get_settings)]) -> LLMClient:
+    if settings.llm_api_key is None or not settings.llm_api_key.get_secret_value():
+        raise LLMNotConfiguredError("LLM API key is not configured")
+    return _anthropic_client(settings.llm_api_key.get_secret_value(), settings.llm_model)
 
 
 @app.get("/health")
@@ -68,11 +97,15 @@ def health() -> dict[str, str]:
 
 
 @app.post("/jobs/analyze", response_model=JobAnalysisOut)
-def analyze_job(posting: JobPostingIn) -> JobAnalysisOut:
+def analyze_job(
+    posting: JobPostingIn, llm: Annotated[LLMClient, Depends(get_llm_client)]
+) -> JobAnalysisOut:
+    requirements = llm.extract_job_requirements(posting.description)
     return JobAnalysisOut(
         title=posting.title,
         company=posting.company,
         location=posting.location,
         description_word_count=len(posting.description.split()),
         status="received",
+        requirements=requirements,
     )

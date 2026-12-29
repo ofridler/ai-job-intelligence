@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     environment: str = "dev"
     log_level: str = "INFO"
     llm_api_key: SecretStr | None = None
+    llm_model: str = "claude-haiku-5-5"
 
 
 @lru_cache
