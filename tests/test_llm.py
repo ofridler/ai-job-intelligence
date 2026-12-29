@@ -1,57 +1,44 @@
 import logging
-from typing import Any
+import random
 
-import anthropic
-import httpx2
 import pytest
-from anthropic.types import Message, TextBlock, ToolUseBlock, Usage
+from anthropic.types import TextBlock, ToolUseBlock
 
-from app.llm import REQUIREMENTS_TOOL, TOOL_NAME, AnthropicLLMClient, LLMRequestError
+from app.llm import (
+    MAX_ATTEMPTS,
+    REQUIREMENTS_TOOL,
+    TOOL_NAME,
+    AnthropicLLMClient,
+    LLMRequestError,
+    cost_usd,
+)
 from app.models import JobRequirements
+from tests.sdk_stubs import (
+    TOOL_INPUT,
+    FakeClock,
+    connection_error,
+    make_client,
+    make_message,
+    status_error,
+    timeout_error,
+)
 
 DESCRIPTION = "Senior Python engineer, 5+ years, FastAPI required, Kubernetes a plus. Remote."
-TOOL_INPUT = {
-    "required_skills": ["Python", "FastAPI"],
-    "nice_to_have": ["Kubernetes"],
-    "years_experience": 5,
-    "seniority": "senior",
-    "remote_policy": "remote",
-}
 
 
-def make_message(content: list[Any], stop_reason: str) -> Message:
-    return Message(
-        id="msg_test",
-        type="message",
-        role="assistant",
-        model="claude-haiku-5-5",
-        content=content,
-        stop_reason=stop_reason,
-        stop_sequence=None,
-        usage=Usage(input_tokens=10, output_tokens=20),
-    )
+@pytest.fixture
+def app_logs(caplog):
+    logger = logging.getLogger("app")
+    logger.addHandler(caplog.handler)
+    yield caplog
+    logger.removeHandler(caplog.handler)
 
 
-class StubMessages:
-    def __init__(self, result: Message | Exception) -> None:
-        self.result = result
-        self.kwargs: dict[str, Any] = {}
-
-    def create(self, **kwargs: Any) -> Message:
-        self.kwargs = kwargs
-        if isinstance(self.result, Exception):
-            raise self.result
-        return self.result
+def records(caplog, message):
+    return [r for r in caplog.records if r.getMessage() == message]
 
 
-class StubAnthropic:
-    def __init__(self, result: Message | Exception) -> None:
-        self.messages = StubMessages(result)
-
-
-def make_client(result: Message | Exception) -> tuple[AnthropicLLMClient, StubAnthropic]:
-    stub = StubAnthropic(result)
-    return AnthropicLLMClient(api_key="unused", model="claude-haiku-5-5", client=stub), stub
+# --- request shape and parsing ---
 
 
 def test_tool_schema_matches_model_fields():
@@ -60,65 +47,170 @@ def test_tool_schema_matches_model_fields():
     assert set(schema["required"]) == set(JobRequirements.model_fields)
 
 
-def test_extracts_requirements_with_forced_tool():
-    tool_use = ToolUseBlock(id="toolu_1", type="tool_use", name=TOOL_NAME, input=TOOL_INPUT)
-    llm, stub = make_client(make_message([tool_use], "tool_use"))
+def test_success_returns_requirements_and_meta():
+    llm, stub, _ = make_client([make_message(input_tokens=1_000, output_tokens=200)])
 
     result = llm.extract_job_requirements(DESCRIPTION)
 
-    assert result == JobRequirements(**TOOL_INPUT)
-    kwargs = stub.messages.kwargs
+    assert result.requirements == JobRequirements(**TOOL_INPUT)
+    assert result.meta.model == "claude-haiku-5-5"
+    assert (result.meta.input_tokens, result.meta.output_tokens) == (1_000, 200)
+    assert result.meta.cost_usd == pytest.approx(0.0002)  # 1000*0.10/1M + 200*0.50/1M
+    assert result.meta.attempts == 1
+    kwargs = stub.messages.calls[0]
     assert kwargs["model"] == "claude-haiku-5-5"
     assert kwargs["tool_choice"] == {"type": "tool", "name": TOOL_NAME}
     assert kwargs["tools"] == [REQUIREMENTS_TOOL]
     assert kwargs["messages"] == [{"role": "user", "content": DESCRIPTION}]
+    assert kwargs["timeout"] == 30.0
 
 
-def test_refusal_raises_domain_error():
+def test_sdk_client_has_builtin_retries_disabled():
+    llm = AnthropicLLMClient(api_key="sk-test", model="claude-haiku-5-5")
+    assert llm._client.max_retries == 0
+
+
+def test_refusal_is_not_retried():
     text = TextBlock(type="text", text="I can't help with that.", citations=None)
-    llm, _ = make_client(make_message([text], "refusal"))
+    llm, stub, clock = make_client([make_message([text], stop_reason="refusal")])
     with pytest.raises(LLMRequestError):
         llm.extract_job_requirements(DESCRIPTION)
+    assert len(stub.messages.calls) == 1
+    assert clock.sleeps == []
 
 
-def test_invalid_tool_input_raises_domain_error():
-    tool_use = ToolUseBlock(
-        id="toolu_1", type="tool_use", name=TOOL_NAME, input={"required_skills": "oops"}
-    )
-    llm, _ = make_client(make_message([tool_use], "tool_use"))
+def test_invalid_tool_output_is_not_retried():
+    bad = ToolUseBlock(id="t", type="tool_use", name=TOOL_NAME, input={"required_skills": "x"})
+    llm, stub, _ = make_client([make_message([bad])])
     with pytest.raises(LLMRequestError):
         llm.extract_job_requirements(DESCRIPTION)
+    assert len(stub.messages.calls) == 1
+
+
+# --- retry policy ---
 
 
 @pytest.mark.parametrize(
-    "error",
-    [
-        anthropic.APIConnectionError(
-            message="SDK-INTERNAL-DETAIL",
-            request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages"),
-        ),
-        anthropic.InternalServerError(
-            "SDK-INTERNAL-DETAIL",
-            response=httpx2.Response(
-                500, request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
-            ),
-            body=None,
-        ),
-    ],
+    "transient",
+    [status_error(429), status_error(500), status_error(529), timeout_error(), connection_error()],
 )
-def test_sdk_errors_become_domain_errors(error, caplog):
-    llm, _ = make_client(error)
-    logger = logging.getLogger("app")
-    logger.addHandler(caplog.handler)
-    try:
-        with pytest.raises(LLMRequestError) as exc_info:
-            llm.extract_job_requirements(DESCRIPTION)
-    finally:
-        logger.removeHandler(caplog.handler)
-    # Neither the SDK message nor the description reaches logs.
-    assert caplog.records, "expected a failure log line"
-    assert "SDK-INTERNAL-DETAIL" not in caplog.text
-    assert DESCRIPTION not in caplog.text
-    assert "SDK-INTERNAL-DETAIL" not in str(exc_info.value)
-    assert exc_info.value.__cause__ is None
-    assert exc_info.value.__suppress_context__
+def test_transient_failure_then_success(transient):
+    llm, stub, clock = make_client([transient, make_message()])
+
+    result = llm.extract_job_requirements(DESCRIPTION)
+
+    assert result.meta.attempts == 2
+    assert len(stub.messages.calls) == 2
+    assert len(clock.sleeps) == 1
+    assert 0 <= clock.sleeps[0] <= 1.0  # full jitter, first backoff capped at base
+    assert result.meta.latency_ms == pytest.approx(clock.sleeps[0] * 1000, abs=0.01)
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_permanent_failure_is_not_retried(status, app_logs):
+    llm, stub, clock = make_client([status_error(status), make_message()])
+
+    with pytest.raises(LLMRequestError):
+        llm.extract_job_requirements(DESCRIPTION)
+
+    assert len(stub.messages.calls) == 1
+    assert clock.sleeps == []
+    [failed] = records(app_logs, "llm_call_failed")
+    assert failed.attempts == 1
+    assert failed.last_status == status
+
+
+def test_retries_exhausted_after_max_attempts(app_logs):
+    llm, stub, clock = make_client([timeout_error()] * MAX_ATTEMPTS)
+
+    with pytest.raises(LLMRequestError) as exc_info:
+        llm.extract_job_requirements(DESCRIPTION)
+
+    assert len(stub.messages.calls) == MAX_ATTEMPTS == 3
+    assert len(clock.sleeps) == MAX_ATTEMPTS - 1
+    assert 0 <= clock.sleeps[1] <= 2.0  # second backoff: up to base * 2
+    [failed] = records(app_logs, "llm_call_failed")
+    assert failed.attempts == 3
+    assert failed.last_error_type == "APITimeoutError"
+    assert len(records(app_logs, "llm_retry")) == 2
+    # Nothing sensitive leaks into the error or the logs.
+    assert exc_info.value.__cause__ is None and exc_info.value.__suppress_context__
+    assert DESCRIPTION not in app_logs.text
+    for record in app_logs.records:
+        assert DESCRIPTION not in str(record.__dict__)
+        assert "SDK-INTERNAL-DETAIL" not in str(record.__dict__)
+
+
+def test_retry_after_header_is_honoured():
+    llm, _, clock = make_client([status_error(429, {"retry-after": "7"}), make_message()])
+    result = llm.extract_job_requirements(DESCRIPTION)
+    assert clock.sleeps == [7.0]
+    assert result.meta.attempts == 2
+
+
+def test_time_budget_stops_retries():
+    # The first attempt uses 59s of the 60s budget; a 2s retry-after would overrun it.
+    clock = FakeClock()
+    llm, stub, _ = make_client(
+        [status_error(429, {"retry-after": "2"}), make_message()], clock=clock
+    )
+    original_create = stub.messages.create
+
+    def slow_create(**kwargs):
+        clock.now += 59
+        return original_create(**kwargs)
+
+    stub.messages.create = slow_create
+
+    with pytest.raises(LLMRequestError):
+        llm.extract_job_requirements(DESCRIPTION)
+    assert clock.sleeps == []
+    assert len(stub.messages.calls) == 1
+
+
+def test_per_attempt_timeout_shrinks_with_remaining_budget():
+    clock = FakeClock()
+    llm, stub, _ = make_client(
+        [status_error(503, {"retry-after": "45"}), make_message()], clock=clock
+    )
+    llm.extract_job_requirements(DESCRIPTION)
+    assert stub.messages.calls[0]["timeout"] == 30.0
+    assert stub.messages.calls[1]["timeout"] == pytest.approx(15.0)  # 60 - 45
+
+
+def test_backoff_uses_injected_rng():
+    llm, _, clock = make_client([status_error(500), make_message()])
+    llm._rng = random.Random(42)
+    expected = random.Random(42).uniform(0, 1.0)
+    llm.extract_job_requirements(DESCRIPTION)
+    assert clock.sleeps == [expected]
+
+
+# --- cost ---
+
+
+def test_cost_calculation():
+    # 100K input at $0.10 + 1M output at $0.50 (still the standard tier).
+    assert cost_usd("claude-haiku-5-5", 100_000, 1_000_000) == pytest.approx(0.51)
+    assert cost_usd("claude-sonnet-5-6", 1_000_000, 1_000_000) == pytest.approx(12.0)
+    assert cost_usd("claude-sonnet-5-6", 2_000, 500) == pytest.approx(0.009)
+    # Haiku 5.5 prompts above 100K input tokens bill at $0.50 / $2.50.
+    assert cost_usd("claude-haiku-5-5", 100_000, 0) == pytest.approx(0.01)
+    # 100_001*0.50/1M + 1_000*2.50/1M = 0.0525005, rounded to 6 places.
+    assert cost_usd("claude-haiku-5-5", 100_001, 1_000) == 0.0525
+    assert cost_usd("unknown-model", 1_000, 1_000) is None
+
+
+def test_unpriced_model_still_succeeds_with_null_cost():
+    llm, _, _ = make_client([make_message()], model="some-future-model")
+    result = llm.extract_job_requirements(DESCRIPTION)
+    assert result.meta.cost_usd is None
+
+
+def test_success_log_line_has_cost_and_attempts(app_logs):
+    llm, _, _ = make_client([make_message()])
+    llm.extract_job_requirements(DESCRIPTION)
+    [line] = records(app_logs, "llm_call")
+    assert line.cost_usd == pytest.approx(0.0002)
+    assert line.attempts == 1
+    assert DESCRIPTION not in str(line.__dict__)

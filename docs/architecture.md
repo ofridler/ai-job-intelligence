@@ -4,9 +4,9 @@
 ai-job-intelligence will become a service that ingests job postings and uses LLMs to
 extract structure, compare postings and answer questions about the job market.
 
-Today it is the skeleton: `GET /health` and `POST /jobs/analyze`. The analyze endpoint
-validates a posting and returns a word count with `status="received"`. No LLM is called
-yet; the endpoint fixes the request and response contract first.
+Today: `GET /health` and `POST /jobs/analyze`. The analyze endpoint validates a posting,
+asks Claude (Haiku 5.5 by default) to extract its requirements, and returns them with
+call metadata: model, tokens, cost, latency and attempts.
 
 ## Decisions so far
 - **FastAPI + Pydantic as the contract.** Request and response models (`app/models.py`)
@@ -23,13 +23,23 @@ yet; the endpoint fixes the request and response contract first.
 - **Uniform error format.** Unhandled exceptions return
   `500 {"error": "internal_error", "request_id": ...}`. Tracebacks go to logs only; the
   request_id links a user report to the log entry.
+- **LLM behind a protocol.** `app/llm.py` defines `LLMClient`; the route gets one through
+  `Depends`, so tests swap in fakes and CI never calls the API. A forced, strict tool
+  call makes the model answer in the `JobRequirements` schema, which Pydantic validates.
+  SDK errors never reach the API layer: they become `LLMRequestError` (502), and a
+  missing key is `LLMNotConfiguredError` (503).
+- **Own retry loop, SDK retries off.** Up to 3 attempts within 60s, full-jitter
+  exponential backoff (honouring `retry-after`), and only on 429, 5xx, timeouts and
+  connection errors. The SDK's built-in retries also retry 408/409, have no total
+  budget, hide the attempt count and cannot have their sleep injected for tests.
+- **Cost per call.** A pricing table in code turns token usage into `cost_usd`, logged on
+  every call and returned in `meta`. Unknown models report `null` rather than a guess.
 - **CI gates.** GitHub Actions runs ruff check, ruff format --check, mypy (on `app/`,
   `disallow_untyped_defs`) and pytest on every push to main and every PR. Every change
   needs a passing test.
 
 ## What comes next
-1. **LLM extraction:** turn a raw posting into structured fields (skills, seniority,
-   salary, remote policy), validated by a Pydantic output model.
+1. **Richer extraction:** salary, location details and more fields, measured by evals.
 2. **RAG:** store postings with embeddings and answer questions grounded in them.
 3. **Agent + MCP:** an agent that uses retrieval and analysis as tools, exposed over MCP.
 4. **Evals:** a labelled set of postings and automated checks on extraction quality,
@@ -37,7 +47,8 @@ yet; the endpoint fixes the request and response contract first.
 
 ## Deliberately not built yet
 - **Database and persistence:** nothing needs storing until extraction exists.
-- **LLM client:** the contract comes first; the key setting is already in place.
+- **Prompt caching, streaming, async LLM calls:** prompts are short and calls are
+  one-shot; revisit with volume or longer prompts.
 - **Auth, rate limiting:** no external users yet.
 - **Docker and deployment:** runs locally and in CI; packaging comes with a real deploy target.
 - **Background jobs, caching, metrics and tracing:** add when load or latency calls for them.

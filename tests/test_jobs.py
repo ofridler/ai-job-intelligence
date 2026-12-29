@@ -2,6 +2,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app, get_llm_client
 from tests.conftest import FakeLLMClient
+from tests.sdk_stubs import make_client, make_message, status_error
 
 client = TestClient(app)
 
@@ -31,6 +32,14 @@ def test_analyze_valid_posting(fake_llm):
             "years_experience": 3,
             "seniority": "mid",
             "remote_policy": "remote",
+        },
+        "meta": {
+            "model": "fake-model",
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "cost_usd": 0.000035,
+            "latency_ms": 12.5,
+            "attempts": 1,
         },
     }
     assert fake_llm.calls == [DESCRIPTION]
@@ -68,3 +77,28 @@ def test_analyze_llm_failure_returns_502():
         "request_id": response.headers["X-Request-ID"],
     }
     assert "fake failure" not in response.text
+
+
+def test_analyze_permanent_llm_error_returns_502_without_retry():
+    # Real AnthropicLLMClient, stubbed SDK: a 400 must not be retried.
+    llm, stub, clock = make_client([status_error(400)])
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    response = client.post("/jobs/analyze", json=VALID_POSTING)
+    assert response.status_code == 502
+    assert response.json() == {
+        "error": "llm_upstream_error",
+        "request_id": response.headers["X-Request-ID"],
+    }
+    assert len(stub.messages.calls) == 1
+    assert clock.sleeps == []
+
+
+def test_analyze_transient_error_then_success_reports_attempts():
+    llm, stub, _ = make_client([status_error(529), make_message()])
+    app.dependency_overrides[get_llm_client] = lambda: llm
+    response = client.post("/jobs/analyze", json=VALID_POSTING)
+    assert response.status_code == 200
+    meta = response.json()["meta"]
+    assert meta["attempts"] == 2
+    assert meta["model"] == "claude-haiku-5-5"
+    assert meta["cost_usd"] == 0.0002

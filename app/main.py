@@ -100,12 +100,13 @@ def health() -> dict[str, str]:
 def analyze_job(
     posting: JobPostingIn, llm: Annotated[LLMClient, Depends(get_llm_client)]
 ) -> JobAnalysisOut:
-    requirements = llm.extract_job_requirements(posting.description)
+    extraction = llm.extract_job_requirements(posting.description)
     return JobAnalysisOut(
         title=posting.title,
         company=posting.company,
         location=posting.location,
         description_word_count=len(posting.description.split()),
         status="received",
-        requirements=requirements,
+        requirements=extraction.requirements,
+        meta=extraction.meta,
     )

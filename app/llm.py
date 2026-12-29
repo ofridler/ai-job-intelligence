@@ -1,19 +1,29 @@
 """LLM access behind a small protocol, so the API layer never sees SDK types or errors."""
 
 import logging
+import random
 import time
-from typing import Any, Protocol
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, NoReturn, Protocol
 
 import anthropic
 from anthropic.types import ToolChoiceToolParam, ToolParam, ToolUseBlock
 from pydantic import ValidationError
 
-from app.models import JobRequirements
+from app.models import JobRequirements, LLMCallMeta
 
 logger = logging.getLogger("app.llm")
 
-TIMEOUT_SECONDS = 30.0
-MAX_RETRIES = 1
+# Retry policy. We run our own loop instead of the SDK's built-in retries
+# (max_retries=0 on the SDK client) because the SDK's cannot express this policy:
+# it also retries 408/409 and x-should-retry responses, has no total time budget,
+# does not report the attempt count, and its sleep cannot be injected for tests.
+MAX_ATTEMPTS = 3
+TOTAL_BUDGET_S = 60.0
+PER_ATTEMPT_TIMEOUT_S = 30.0
+BACKOFF_BASE_S = 1.0
+BACKOFF_CAP_S = 8.0
 MAX_TOKENS = 2048
 TOOL_NAME = "record_job_requirements"
 
@@ -64,50 +74,163 @@ class LLMNotConfiguredError(LLMError):
 
 
 class LLMRequestError(LLMError):
-    """The LLM call failed or returned output we cannot use."""
+    """The LLM call failed, retries were exhausted, or the output is unusable."""
+
+
+@dataclass(frozen=True)
+class ModelPricing:
+    """USD per million tokens. Optional long-prompt rates apply above the threshold."""
+
+    input_per_mtok: float
+    output_per_mtok: float
+    long_prompt_threshold: int | None = None
+    long_input_per_mtok: float | None = None
+    long_output_per_mtok: float | None = None
+
+
+PRICING: dict[str, ModelPricing] = {
+    # Haiku 5.5 bills prompts over 100K input tokens at a higher rate.
+    "claude-haiku-5-5": ModelPricing(0.10, 0.50, 100_000, 0.50, 2.50),
+    "claude-sonnet-5-6": ModelPricing(2.00, 10.00),
+}
+
+
+def cost_usd(model: str, input_tokens: int, output_tokens: int) -> float | None:
+    pricing = PRICING.get(model)
+    if pricing is None:
+        return None
+    input_rate, output_rate = pricing.input_per_mtok, pricing.output_per_mtok
+    if (
+        pricing.long_prompt_threshold is not None
+        and input_tokens > pricing.long_prompt_threshold
+        and pricing.long_input_per_mtok is not None
+        and pricing.long_output_per_mtok is not None
+    ):
+        input_rate, output_rate = pricing.long_input_per_mtok, pricing.long_output_per_mtok
+    return round((input_tokens * input_rate + output_tokens * output_rate) / 1_000_000, 6)
+
+
+@dataclass(frozen=True)
+class LLMExtraction:
+    requirements: JobRequirements
+    meta: LLMCallMeta
 
 
 class LLMClient(Protocol):
-    def extract_job_requirements(self, description: str) -> JobRequirements: ...
+    def extract_job_requirements(self, description: str) -> LLMExtraction: ...
+
+
+def _is_transient(exc: anthropic.APIError) -> bool:
+    if isinstance(exc, anthropic.APIConnectionError):  # includes APITimeoutError
+        return True
+    if isinstance(exc, anthropic.APIStatusError):
+        return exc.status_code == 429 or exc.status_code >= 500
+    return False
+
+
+def _retry_after_s(exc: anthropic.APIError) -> float | None:
+    if not isinstance(exc, anthropic.APIStatusError):
+        return None
+    value = exc.response.headers.get("retry-after")
+    try:
+        return max(0.0, float(value)) if value is not None else None
+    except ValueError:  # HTTP-date form: fall back to our own backoff
+        return None
 
 
 class AnthropicLLMClient:
-    def __init__(self, api_key: str, model: str, client: anthropic.Anthropic | None = None) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        client: anthropic.Anthropic | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        rng: random.Random | None = None,
+    ) -> None:
         self._model = model
-        # `client` lets tests inject a stub; production builds the real SDK client.
+        # `client`, `sleep`, `clock` and `rng` are injectable for tests.
         self._client: anthropic.Anthropic = client or anthropic.Anthropic(
-            api_key=api_key, timeout=TIMEOUT_SECONDS, max_retries=MAX_RETRIES
+            api_key=api_key, timeout=PER_ATTEMPT_TIMEOUT_S, max_retries=0
         )
+        self._sleep = sleep
+        self._clock = clock
+        self._rng = rng or random.Random()
 
-    def extract_job_requirements(self, description: str) -> JobRequirements:
+    def _backoff_s(self, attempt: int, exc: anthropic.APIError) -> float:
+        retry_after = _retry_after_s(exc)
+        if retry_after is not None:
+            return retry_after
+        # Full jitter: uniform in [0, min(cap, base * 2^(attempt-1))].
+        return self._rng.uniform(0, min(BACKOFF_CAP_S, BACKOFF_BASE_S * 2 ** (attempt - 1)))
+
+    def extract_job_requirements(self, description: str) -> LLMExtraction:
         tool_choice: ToolChoiceToolParam = {"type": "tool", "name": TOOL_NAME}
-        start = time.perf_counter()
+        start = self._clock()
+        deadline = start + TOTAL_BUDGET_S
         # Log metadata only: never the description text, the key, or SDK messages.
         log_extra: dict[str, Any] = {"model": self._model, "description_chars": len(description)}
-        try:
-            response = self._client.messages.create(
-                model=self._model,
-                max_tokens=MAX_TOKENS,
-                system=SYSTEM_PROMPT,
-                tools=[REQUIREMENTS_TOOL],
-                tool_choice=tool_choice,
-                messages=[{"role": "user", "content": description}],
+
+        def fail(attempts: int, error_type: str, status: int | None = None) -> NoReturn:
+            log_extra.update(
+                attempts=attempts,
+                last_error_type=error_type,
+                last_status=status,
+                latency_ms=round((self._clock() - start) * 1000, 2),
             )
-        except anthropic.APIStatusError as exc:
-            log_extra |= {"error_type": type(exc).__name__, "upstream_status": exc.status_code}
-            logger.warning("llm_call_failed", extra=log_extra)
-            raise LLMRequestError("LLM request failed") from None
-        except anthropic.APIConnectionError as exc:  # includes APITimeoutError
-            log_extra |= {"error_type": type(exc).__name__}
             logger.warning("llm_call_failed", extra=log_extra)
             raise LLMRequestError("LLM request failed") from None
 
-        log_extra |= {
-            "stop_reason": response.stop_reason,
-            "input_tokens": response.usage.input_tokens,
-            "output_tokens": response.usage.output_tokens,
-            "duration_ms": round((time.perf_counter() - start) * 1000, 2),
-        }
+        attempt = 0
+        while True:
+            attempt += 1
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                fail(attempt - 1, "BudgetExhausted")
+            try:
+                response = self._client.messages.create(
+                    model=self._model,
+                    max_tokens=MAX_TOKENS,
+                    system=SYSTEM_PROMPT,
+                    tools=[REQUIREMENTS_TOOL],
+                    tool_choice=tool_choice,
+                    messages=[{"role": "user", "content": description}],
+                    timeout=min(PER_ATTEMPT_TIMEOUT_S, remaining),
+                )
+                break
+            except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
+                error_type = type(exc).__name__
+                status = exc.status_code if isinstance(exc, anthropic.APIStatusError) else None
+                if not _is_transient(exc) or attempt >= MAX_ATTEMPTS:
+                    fail(attempt, error_type, status)
+                delay = self._backoff_s(attempt, exc)
+                if self._clock() + delay >= deadline:
+                    fail(attempt, error_type, status)
+                logger.info(
+                    "llm_retry",
+                    extra={
+                        "model": self._model,
+                        "attempt": attempt,
+                        "error_type": error_type,
+                        "status": status,
+                        "backoff_s": round(delay, 3),
+                    },
+                )
+                self._sleep(delay)
+
+        usage = response.usage
+        meta = LLMCallMeta(
+            model=self._model,
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cost_usd=cost_usd(self._model, usage.input_tokens, usage.output_tokens),
+            latency_ms=round((self._clock() - start) * 1000, 2),
+            attempts=attempt,
+        )
+        if meta.cost_usd is None:
+            logger.warning("llm_model_not_priced", extra={"model": self._model})
+        # The call is billed even if its output is unusable, so cost goes on every line.
+        log_extra |= meta.model_dump() | {"stop_reason": response.stop_reason}
 
         tool_input = next(
             (
@@ -117,16 +240,13 @@ class AnthropicLLMClient:
             ),
             None,
         )
-        # refusal / max_tokens / schema_enforcement_failed: the tool input is not usable.
+        # refusal / max_tokens / schema_enforcement_failed: not transient, not retried.
         if response.stop_reason != "tool_use" or tool_input is None:
-            logger.warning("llm_unusable_response", extra=log_extra)
-            raise LLMRequestError("LLM returned no usable result")
-
+            fail(attempt, f"UnusableResponse:{response.stop_reason}")
         try:
             requirements = JobRequirements.model_validate(tool_input)
         except ValidationError:
-            logger.warning("llm_invalid_output", extra=log_extra)
-            raise LLMRequestError("LLM output failed validation") from None
+            fail(attempt, "InvalidToolOutput")
 
         logger.info("llm_call", extra=log_extra)
-        return requirements
+        return LLMExtraction(requirements=requirements, meta=meta)

@@ -3,9 +3,9 @@ from collections.abc import Iterator
 import pytest
 
 from app.config import Settings, get_settings
-from app.llm import LLMRequestError
+from app.llm import LLMExtraction, LLMRequestError
 from app.main import app, get_llm_client
-from app.models import JobRequirements
+from app.models import JobRequirements, LLMCallMeta
 
 FAKE_REQUIREMENTS = JobRequirements(
     required_skills=["Python", "FastAPI"],
@@ -14,6 +14,14 @@ FAKE_REQUIREMENTS = JobRequirements(
     seniority="mid",
     remote_policy="remote",
 )
+FAKE_META = LLMCallMeta(
+    model="fake-model",
+    input_tokens=100,
+    output_tokens=50,
+    cost_usd=0.000035,
+    latency_ms=12.5,
+    attempts=1,
+)
 
 
 class FakeLLMClient:
@@ -21,11 +29,11 @@ class FakeLLMClient:
         self.fail = fail
         self.calls: list[str] = []
 
-    def extract_job_requirements(self, description: str) -> JobRequirements:
+    def extract_job_requirements(self, description: str) -> LLMExtraction:
         self.calls.append(description)
         if self.fail:
             raise LLMRequestError("fake failure")
-        return FAKE_REQUIREMENTS
+        return LLMExtraction(requirements=FAKE_REQUIREMENTS, meta=FAKE_META)
 
 
 @pytest.fixture

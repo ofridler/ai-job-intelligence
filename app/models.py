@@ -16,6 +16,15 @@ class JobRequirements(BaseModel):
     remote_policy: str | None
 
 
+class LLMCallMeta(BaseModel):
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float | None  # None when the model is missing from the pricing table
+    latency_ms: float  # whole call, including retries and backoff waits
+    attempts: int
+
+
 class JobAnalysisOut(BaseModel):
     title: str
     company: str
@@ -23,3 +32,4 @@ class JobAnalysisOut(BaseModel):
     description_word_count: int
     status: str
     requirements: JobRequirements
+    meta: LLMCallMeta
