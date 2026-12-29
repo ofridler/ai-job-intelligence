@@ -5,10 +5,10 @@ import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, NoReturn, Protocol
+from typing import Any, Literal, NoReturn, Protocol
 
 import anthropic
-from anthropic.types import ToolChoiceToolParam, ToolParam, ToolUseBlock
+from anthropic.types import OutputConfigParam, ToolChoiceParam, ToolParam, ToolUseBlock
 from pydantic import ValidationError
 
 from app.models import JobRequirements, LLMCallMeta
@@ -24,7 +24,6 @@ TOTAL_BUDGET_S = 60.0
 PER_ATTEMPT_TIMEOUT_S = 30.0
 BACKOFF_BASE_S = 1.0
 BACKOFF_CAP_S = 8.0
-MAX_TOKENS = 2048
 TOOL_NAME = "record_job_requirements"
 
 SYSTEM_PROMPT = (
@@ -35,6 +34,10 @@ SYSTEM_PROMPT = (
     "when the posting does not say. seniority is a short label such as junior, mid, "
     "senior, lead or principal. remote_policy is a short label such as remote, hybrid "
     "or onsite."
+)
+# Only sent when the tool call is not forced (see RequestConfig).
+CALL_TOOL_INSTRUCTION = (
+    f" Always answer by calling the {TOOL_NAME} tool exactly once; do not reply in text."
 )
 
 # Hand-written rather than JobRequirements.model_json_schema(), which adds titles
@@ -111,6 +114,32 @@ def cost_usd(model: str, input_tokens: int, output_tokens: int) -> float | None:
 
 
 @dataclass(frozen=True)
+class RequestConfig:
+    """How to ask a given model for the tool call.
+
+    Claude Haiku 5.5 accepts a forced tool_choice (and then skips thinking). Claude
+    Sonnet 5.6, and the other 5.5+ Sonnet/Opus models, reject a forced tool_choice
+    with a 400 and always think, so they get tool_choice=auto plus a prompt
+    instruction, a low effort, and room in max_tokens for the thinking.
+    """
+
+    force_tool: bool
+    max_tokens: int
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+
+
+REQUEST_CONFIGS: dict[str, RequestConfig] = {
+    "claude-haiku-5-5": RequestConfig(force_tool=True, max_tokens=2048),
+}
+# Unknown models get the safe option: most current models reject a forced tool_choice.
+DEFAULT_REQUEST_CONFIG = RequestConfig(force_tool=False, max_tokens=8000, effort="low")
+
+
+def request_config(model: str) -> RequestConfig:
+    return REQUEST_CONFIGS.get(model, DEFAULT_REQUEST_CONFIG)
+
+
+@dataclass(frozen=True)
 class LLMExtraction:
     requirements: JobRequirements
     meta: LLMCallMeta
@@ -165,7 +194,17 @@ class AnthropicLLMClient:
         return self._rng.uniform(0, min(BACKOFF_CAP_S, BACKOFF_BASE_S * 2 ** (attempt - 1)))
 
     def extract_job_requirements(self, description: str) -> LLMExtraction:
-        tool_choice: ToolChoiceToolParam = {"type": "tool", "name": TOOL_NAME}
+        config = request_config(self._model)
+        tool_choice: ToolChoiceParam
+        system = SYSTEM_PROMPT
+        if config.force_tool:
+            tool_choice = {"type": "tool", "name": TOOL_NAME}
+        else:
+            tool_choice = {"type": "auto"}
+            system += CALL_TOOL_INSTRUCTION
+        output_config: OutputConfigParam | anthropic.Omit = (
+            {"effort": config.effort} if config.effort else anthropic.omit
+        )
         start = self._clock()
         deadline = start + TOTAL_BUDGET_S
         # Log metadata only: never the description text, the key, or SDK messages.
@@ -190,10 +229,11 @@ class AnthropicLLMClient:
             try:
                 response = self._client.messages.create(
                     model=self._model,
-                    max_tokens=MAX_TOKENS,
-                    system=SYSTEM_PROMPT,
+                    max_tokens=config.max_tokens,
+                    system=system,
                     tools=[REQUIREMENTS_TOOL],
                     tool_choice=tool_choice,
+                    output_config=output_config,
                     messages=[{"role": "user", "content": description}],
                     timeout=min(PER_ATTEMPT_TIMEOUT_S, remaining),
                 )

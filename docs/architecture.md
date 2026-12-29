@@ -24,8 +24,10 @@ call metadata: model, tokens, cost, latency and attempts.
   `500 {"error": "internal_error", "request_id": ...}`. Tracebacks go to logs only; the
   request_id links a user report to the log entry.
 - **LLM behind a protocol.** `app/llm.py` defines `LLMClient`; the route gets one through
-  `Depends`, so tests swap in fakes and CI never calls the API. A forced, strict tool
-  call makes the model answer in the `JobRequirements` schema, which Pydantic validates.
+  `Depends`, so tests swap in fakes and CI never calls the API. A strict tool call
+  (forced on Haiku 5.5; `tool_choice: auto` plus an instruction on models that reject
+  forcing, such as Sonnet 5.6) returns the `JobRequirements` schema, which Pydantic
+  validates. Haiku 5.5 is the default: see [model-selection.md](model-selection.md).
   SDK errors never reach the API layer: they become `LLMRequestError` (502), and a
   missing key is `LLMNotConfiguredError` (503).
 - **Own retry loop, SDK retries off.** Up to 3 attempts within 60s, full-jitter

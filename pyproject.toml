@@ -31,7 +31,7 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.mypy]
 python_version = "3.12"
-files = ["app"]
+files = ["app", "scripts"]
 exclude = ["^tests/"]
 plugins = ["pydantic.mypy"]
 disallow_untyped_defs = true

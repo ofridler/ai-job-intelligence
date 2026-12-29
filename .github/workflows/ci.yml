@@ -21,6 +21,6 @@ jobs:
       - name: Format check
         run: uv run ruff format --check
       - name: Type check
-        run: uv run mypy app
+        run: uv run mypy app scripts
       - name: Tests
         run: uv run pytest

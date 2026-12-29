@@ -1,10 +1,12 @@
 import logging
 import random
 
+import anthropic
 import pytest
 from anthropic.types import TextBlock, ToolUseBlock
 
 from app.llm import (
+    CALL_TOOL_INSTRUCTION,
     MAX_ATTEMPTS,
     REQUIREMENTS_TOOL,
     TOOL_NAME,
@@ -214,3 +216,39 @@ def test_success_log_line_has_cost_and_attempts(app_logs):
     assert line.cost_usd == pytest.approx(0.0002)
     assert line.attempts == 1
     assert DESCRIPTION not in str(line.__dict__)
+
+
+# --- per-model request config ---
+
+
+def test_haiku_request_forces_tool_without_effort():
+    llm, stub, _ = make_client([make_message()], model="claude-haiku-5-5")
+    llm.extract_job_requirements(DESCRIPTION)
+    kwargs = stub.messages.calls[0]
+    assert kwargs["tool_choice"] == {"type": "tool", "name": TOOL_NAME}
+    assert kwargs["max_tokens"] == 2048
+    assert kwargs["output_config"] is anthropic.omit
+    assert CALL_TOOL_INSTRUCTION not in kwargs["system"]
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-5-6", "some-future-model"])
+def test_non_forcing_models_use_auto_tool_choice(model):
+    llm, stub, _ = make_client([make_message()], model=model)
+    result = llm.extract_job_requirements(DESCRIPTION)
+    kwargs = stub.messages.calls[0]
+    assert kwargs["tool_choice"] == {"type": "auto"}
+    assert kwargs["output_config"] == {"effort": "low"}
+    assert kwargs["max_tokens"] == 8000
+    assert kwargs["system"].endswith(CALL_TOOL_INSTRUCTION)
+    assert kwargs["tools"] == [REQUIREMENTS_TOOL]
+    assert result.requirements == JobRequirements(**TOOL_INPUT)
+
+
+def test_text_reply_without_tool_call_is_an_error():
+    text = TextBlock(type="text", text='{"required_skills": []}', citations=None)
+    llm, stub, _ = make_client(
+        [make_message([text], stop_reason="end_turn")], model="claude-sonnet-5-6"
+    )
+    with pytest.raises(LLMRequestError):
+        llm.extract_job_requirements(DESCRIPTION)
+    assert len(stub.messages.calls) == 1
