@@ -4,7 +4,8 @@
 ai-job-intelligence will become a service that ingests job postings and uses LLMs to
 extract structure, compare postings and answer questions about the job market.
 
-Today: `GET /health`, `POST /jobs/analyze`, `POST /jobs/ingest` and `POST /jobs/search`. The analyze endpoint validates a posting,
+Today: `GET /health`, `POST /jobs/analyze`, `POST /jobs/ingest`, `POST /jobs/search` and
+`POST /agent/job-fit`. The analyze endpoint validates a posting,
 asks Claude (Haiku 5.5 by default) to extract its requirements, and returns them with
 call metadata: model, tokens, cost, latency and attempts.
 
@@ -54,6 +55,16 @@ call metadata: model, tokens, cost, latency and attempts.
   approximate scan and so could return fewer than `top_k` postings. Cost grows with the number of
   chunks that pass the filters; revisit (pgvector iterative scans) when it gets slow. Postings with
   unknown years are left out when a maximum is given. There is no keyword ranking yet.
+- **Job-fit agent: hand-written loop, read-only tools.** `app/agent.py` lets the model choose among
+  `get_posting`, `search_similar` (the same code as `/jobs/search`) and `compute_skill_gap`
+  (deterministic). One step is one model call, 6 at most; at the limit, pending tool calls are not
+  run and the request fails with 502. Tool errors go back to the model so it can recover.
+  - Matched and missing skills in the response are computed in code from stored data, and an answer
+    given without reading the posting is rejected.
+  - The proposed action is never executed: no code does so, no tool writes anything, and the server
+    sets `requires_approval`. That also limits what instructions hidden in a posting can do.
+  - Extraction and agent calls share one retry, timeout and cost path in `app/llm.py`. There is no
+    cap on the whole run, so the worst case is 6 steps of 60s each.
 - **CI gates.** GitHub Actions runs ruff check, ruff format --check, mypy (on `app/`,
   `disallow_untyped_defs`) and pytest on every push to main and every PR. Every change
   needs a passing test.
@@ -61,7 +72,7 @@ call metadata: model, tokens, cost, latency and attempts.
 ## What comes next
 1. **Richer extraction:** salary, location details and more fields, measured by evals.
 2. **RAG answers:** answer questions grounded in the chunks that search returns; then a Postgres service in CI so integration tests run there.
-3. **Agent + MCP:** an agent that uses retrieval and analysis as tools, exposed over MCP.
+3. **MCP:** expose search and the job-fit agent's tools over MCP.
 4. **Evals:** a labelled set of postings and automated checks on extraction quality,
    run in CI before model or prompt changes ship.
 

@@ -8,6 +8,12 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
+from app.agent import (
+    AgentInvalidAnswerError,
+    AgentMaxStepsError,
+    PostingNotFoundError,
+    run_job_fit,
+)
 from app.chunking import chunk_words
 from app.config import Settings, get_settings
 from app.embeddings import (
@@ -16,18 +22,26 @@ from app.embeddings import (
     EmbeddingsRequestError,
     VoyageEmbeddingsClient,
 )
-from app.llm import AnthropicLLMClient, LLMClient, LLMNotConfiguredError, LLMRequestError
+from app.llm import (
+    AgentLLM,
+    AnthropicLLMClient,
+    LLMClient,
+    LLMNotConfiguredError,
+    LLMRequestError,
+)
 from app.logging_config import setup_logging
 from app.models import (
     JobAnalysisOut,
+    JobFitIn,
+    JobFitOut,
     JobIngestOut,
     JobPostingIn,
     JobSearchIn,
     JobSearchOut,
-    SearchFilters,
 )
 from app.repository import PostgresPostingRepository, PostingRepository
-from app.skills import normalize_requirements, normalize_skills
+from app.search import search_postings
+from app.skills import normalize_requirements
 
 settings = get_settings()
 setup_logging(settings.log_level)
@@ -108,15 +122,40 @@ app.add_exception_handler(EmbeddingsNotConfiguredError, embeddings_not_configure
 app.add_exception_handler(EmbeddingsRequestError, embeddings_request_error_handler)
 
 
+async def posting_not_found_handler(request: Request, exc: Exception) -> JSONResponse:
+    return _error_response(request, 404, "posting_not_found")
+
+
+async def agent_max_steps_handler(request: Request, exc: Exception) -> JSONResponse:
+    return _error_response(request, 502, "agent_max_steps_exceeded")
+
+
+async def agent_invalid_answer_handler(request: Request, exc: Exception) -> JSONResponse:
+    return _error_response(request, 502, "agent_invalid_answer")
+
+
+app.add_exception_handler(PostingNotFoundError, posting_not_found_handler)
+app.add_exception_handler(AgentMaxStepsError, agent_max_steps_handler)
+app.add_exception_handler(AgentInvalidAnswerError, agent_invalid_answer_handler)
+
+
 @lru_cache
 def _anthropic_client(api_key: str, model: str) -> AnthropicLLMClient:
     return AnthropicLLMClient(api_key=api_key, model=model)
 
 
-def get_llm_client(settings: Annotated[Settings, Depends(get_settings)]) -> LLMClient:
+def _configured_llm(settings: Settings) -> AnthropicLLMClient:
     if settings.llm_api_key is None or not settings.llm_api_key.get_secret_value():
         raise LLMNotConfiguredError("LLM API key is not configured")
     return _anthropic_client(settings.llm_api_key.get_secret_value(), settings.llm_model)
+
+
+def get_llm_client(settings: Annotated[Settings, Depends(get_settings)]) -> LLMClient:
+    return _configured_llm(settings)
+
+
+def get_agent_llm(settings: Annotated[Settings, Depends(get_settings)]) -> AgentLLM:
+    return _configured_llm(settings)
 
 
 @lru_cache
@@ -180,12 +219,14 @@ def search_jobs(
     embeddings: Annotated[EmbeddingsClient, Depends(get_embeddings_client)],
     repository: Annotated[PostingRepository, Depends(get_repository)],
 ) -> JobSearchOut:
-    # Stored skills went through the same aliases, so "k8s" must become "Kubernetes" here too.
-    skill = normalize_skills([search.skill])[0] if search.skill else None
-    filters = SearchFilters(
-        remote_policy=search.remote_policy,
-        max_years_experience=search.max_years_experience,
-        skill=skill,
-    )
-    vector = embeddings.embed_query(search.query)
-    return JobSearchOut(results=repository.search(vector, search.top_k, filters))
+    return JobSearchOut(results=search_postings(search, embeddings, repository))
+
+
+@app.post("/agent/job-fit", response_model=JobFitOut)
+def job_fit(
+    request: JobFitIn,
+    llm: Annotated[AgentLLM, Depends(get_agent_llm)],
+    embeddings: Annotated[EmbeddingsClient, Depends(get_embeddings_client)],
+    repository: Annotated[PostingRepository, Depends(get_repository)],
+) -> JobFitOut:
+    return run_job_fit(request, llm, embeddings, repository)

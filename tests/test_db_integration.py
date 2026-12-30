@@ -182,3 +182,24 @@ def test_search_without_filters_runs(pg_repo):
     results = pg_repo.search(unit_vector(1.0), 1, SearchFilters())
     assert len(results) == 1
     assert results[0].similarity == pytest.approx(1.0, abs=1e-5)
+
+
+def test_get_posting_returns_the_stored_record(pg_repo):
+    posting_id = _save(pg_repo, [0.5], years=None, skills=["Python", "Kafka"])
+    record = pg_repo.get_posting(posting_id)
+    assert record is not None
+    assert record.model_dump() == {
+        "posting_id": posting_id,
+        "title": "Integration Test Posting",
+        "company": "Acme",
+        "location": None,
+        "description": "x" * 60,
+        "requirements": {
+            "required_skills": ["Python", "Kafka"],
+            "nice_to_have": [],
+            "years_experience": None,
+            "seniority": "mid",
+            "remote_policy": SEARCH_POLICY,
+        },
+    }
+    assert pg_repo.get_posting(2**40) is None

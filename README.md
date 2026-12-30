@@ -58,6 +58,26 @@ Results are best first, one per posting, with its closest chunk. Only `query` is
 `remote_policy` is an exact match. `max_years_experience` leaves out postings that do not
 state their years of experience.
 
+## Job-fit agent
+An agent that reads a stored posting, compares it with a candidate and proposes one next step:
+
+```sh
+curl -X POST http://localhost:8000/agent/job-fit \
+  -H "Content-Type: application/json" \
+  -d '{
+    "posting_id": 3,
+    "profile_skills": ["Python", "PostgreSQL", "Docker"],
+    "years_experience": 4,
+    "preferences": "Hybrid, near Tel Aviv, no on-call"
+  }'
+```
+
+The response has `fit_summary`, `matched_skills`, `missing_skills`, `risks`, `proposed_action`,
+`trace` (the tool calls, in order) and `meta` (`total_tokens`, `total_cost_usd`, `steps_used`).
+The proposed action is only text with `requires_approval: true`: the service never executes it.
+Needs both API keys. The agent stops with `502 agent_max_steps_exceeded` after 6 model calls.
+
+## Search evaluation
 To score search against labelled queries (manual, makes a real Voyage call):
 `uv run python -m scripts.eval_retrieval`. Results are in
 [docs/retrieval-eval.md](docs/retrieval-eval.md).

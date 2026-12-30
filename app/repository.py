@@ -5,9 +5,15 @@ from typing import Protocol
 import psycopg
 from pgvector import Vector
 from pgvector.psycopg import register_vector
-from psycopg.rows import class_row
+from psycopg.rows import class_row, dict_row
 
-from app.models import JobPostingIn, JobRequirements, JobSearchResult, SearchFilters
+from app.models import (
+    JobPostingIn,
+    JobPostingRecord,
+    JobRequirements,
+    JobSearchResult,
+    SearchFilters,
+)
 
 # Filters run before ranking, and the ranking is exact. The HNSW index is not used:
 # it filters after its approximate scan, so a selective filter could return fewer
@@ -49,6 +55,8 @@ class PostingRepository(Protocol):
     ) -> list[JobSearchResult]:
         """Postings that pass the filters, each with its closest chunk, best first."""
         ...
+
+    def get_posting(self, posting_id: int) -> JobPostingRecord | None: ...
 
 
 class PostgresPostingRepository:
@@ -127,3 +135,25 @@ class PostgresPostingRepository:
                 },
             )
             return cur.fetchall()
+
+    def get_posting(self, posting_id: int) -> JobPostingRecord | None:
+        with self.connect() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                """
+                SELECT title, company, location, description, required_skills,
+                       nice_to_have, years_experience, seniority, remote_policy
+                FROM job_postings WHERE id = %s
+                """,
+                (posting_id,),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        return JobPostingRecord(
+            posting_id=posting_id,
+            requirements=JobRequirements.model_validate(row),
+            title=row["title"],
+            company=row["company"],
+            location=row["location"],
+            description=row["description"],
+        )

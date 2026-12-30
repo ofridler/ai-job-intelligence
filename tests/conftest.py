@@ -1,14 +1,28 @@
 import math
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
 from app.config import Settings, get_settings
 from app.embeddings import EMBEDDING_DIM, EmbeddingsRequestError
-from app.llm import LLMExtraction, LLMRequestError
-from app.main import app, get_embeddings_client, get_llm_client, get_repository
-from app.models import JobPostingIn, JobRequirements, JobSearchResult, LLMCallMeta, SearchFilters
+from app.llm import AgentTurn, LLMExtraction, LLMRequestError
+from app.main import (
+    app,
+    get_agent_llm,
+    get_embeddings_client,
+    get_llm_client,
+    get_repository,
+)
+from app.models import (
+    JobPostingIn,
+    JobPostingRecord,
+    JobRequirements,
+    JobSearchResult,
+    LLMCallMeta,
+    SearchFilters,
+)
 
 FAKE_REQUIREMENTS = JobRequirements(
     required_skills=["Python", "FastAPI"],
@@ -37,6 +51,21 @@ class FakeLLMClient:
         if self.fail:
             raise LLMRequestError("fake failure")
         return LLMExtraction(requirements=FAKE_REQUIREMENTS, meta=FAKE_META)
+
+
+class FakeAgentLLM:
+    """Replays a script of turns and records the messages each call received."""
+
+    def __init__(self, script: list[AgentTurn | Exception] | None = None) -> None:
+        self.script = script or []
+        self.calls: list[list[Any]] = []
+
+    def next_turn(self, system, messages, tools, answer_schema) -> AgentTurn:
+        self.calls.append(list(messages))
+        turn = self.script[len(self.calls) - 1]
+        if isinstance(turn, Exception):
+            raise turn
+        return turn
 
 
 class FakeEmbeddingsClient:
@@ -137,10 +166,28 @@ class InMemoryPostingRepository:
         results.sort(key=lambda r: (-r.similarity, r.posting_id))
         return results[:top_k]
 
+    def get_posting(self, posting_id: int) -> JobPostingRecord | None:
+        stored = self.postings.get(posting_id)
+        if stored is None:
+            return None
+        return JobPostingRecord(
+            posting_id=posting_id,
+            title=stored.posting.title,
+            company=stored.posting.company,
+            location=stored.posting.location,
+            description=stored.posting.description,
+            requirements=stored.requirements,
+        )
+
 
 @pytest.fixture
 def fake_llm() -> FakeLLMClient:
     return FakeLLMClient()
+
+
+@pytest.fixture
+def fake_agent_llm() -> FakeAgentLLM:
+    return FakeAgentLLM()
 
 
 @pytest.fixture
@@ -156,6 +203,7 @@ def memory_repo() -> InMemoryPostingRepository:
 @pytest.fixture(autouse=True)
 def _isolate_dependencies(
     fake_llm: FakeLLMClient,
+    fake_agent_llm: FakeAgentLLM,
     fake_embeddings: FakeEmbeddingsClient,
     memory_repo: InMemoryPostingRepository,
     monkeypatch: pytest.MonkeyPatch,
@@ -166,6 +214,7 @@ def _isolate_dependencies(
     monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
     app.dependency_overrides[get_settings] = lambda: Settings(_env_file=None)
     app.dependency_overrides[get_llm_client] = lambda: fake_llm
+    app.dependency_overrides[get_agent_llm] = lambda: fake_agent_llm
     app.dependency_overrides[get_embeddings_client] = lambda: fake_embeddings
     app.dependency_overrides[get_repository] = lambda: memory_repo
     yield

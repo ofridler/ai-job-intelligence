@@ -262,3 +262,66 @@ def test_system_prompt_carries_skill_rules():
     assert "'Go or Python' becomes 'Go' and 'Python'" in system
     assert "in English" in system
     assert "generic filler" in system
+
+
+# --- agent turns ---
+
+AGENT_TOOL = {"name": "get_posting", "input_schema": {"type": "object", "properties": {}}}
+AGENT_CALL = ToolUseBlock(
+    id="toolu_9", type="tool_use", name="get_posting", input={"posting_id": 3}
+)
+AGENT_TEXT = TextBlock(type="text", text='{"ok": true}', citations=None)
+
+
+def next_turn(llm):
+    messages = [{"role": "user", "content": "SECRET-PROFILE"}]
+    return llm.next_turn("system", messages, [AGENT_TOOL], {"type": "object"})
+
+
+def test_agent_turn_returns_tool_calls_and_lets_the_model_choose():
+    message = make_message([AGENT_CALL])
+    llm, stub, _ = make_client([message])
+
+    turn = next_turn(llm)
+
+    [call] = turn.tool_calls
+    assert (call.id, call.name, call.arguments) == ("toolu_9", "get_posting", {"posting_id": 3})
+    assert turn.content == message.content
+    assert turn.meta.cost_usd == pytest.approx(0.0002)
+    kwargs = stub.messages.calls[0]
+    assert kwargs["tool_choice"] == {"type": "auto"}  # not forced, even on Haiku
+    assert kwargs["tools"] == [AGENT_TOOL]
+    assert kwargs["output_config"]["format"] == {
+        "type": "json_schema",
+        "schema": {"type": "object"},
+    }
+
+
+def test_agent_turn_returns_final_answer():
+    llm, _, _ = make_client([make_message([AGENT_TEXT], stop_reason="end_turn")])
+    turn = next_turn(llm)
+    assert turn.tool_calls == []
+    assert turn.text == '{"ok": true}'
+
+
+def test_agent_turn_uses_the_shared_retry_policy(app_logs):
+    llm, _, clock = make_client([status_error(529), make_message([AGENT_CALL])])
+    assert next_turn(llm).meta.attempts == 2
+    assert len(clock.sleeps) == 1
+    assert all("SECRET-PROFILE" not in str(r.__dict__) for r in app_logs.records)
+
+
+@pytest.mark.parametrize(
+    ("content", "stop_reason"),
+    [
+        ([AGENT_CALL], "max_tokens"),  # the call may be cut off
+        ([AGENT_TEXT], "refusal"),
+        ([AGENT_TEXT], "schema_enforcement_failed"),
+        ([], "end_turn"),
+    ],
+)
+def test_agent_turn_rejects_unusable_responses(content, stop_reason):
+    llm, stub, _ = make_client([make_message(content, stop_reason=stop_reason)])
+    with pytest.raises(LLMRequestError):
+        next_turn(llm)
+    assert len(stub.messages.calls) == 1

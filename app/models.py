@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StringConstraints
 
@@ -72,3 +72,56 @@ class JobSearchResult(BaseModel):
 
 class JobSearchOut(BaseModel):
     results: list[JobSearchResult]  # best first, one per posting
+
+
+class JobPostingRecord(BaseModel):
+    """A posting as stored, with its normalized requirements."""
+
+    posting_id: int
+    title: str
+    company: str
+    location: str | None
+    description: str
+    requirements: JobRequirements
+
+
+class SkillGap(BaseModel):
+    matched: list[str]
+    missing: list[str]
+
+
+class JobFitIn(BaseModel):
+    posting_id: int = Field(ge=1)
+    profile_skills: list[str] = Field(max_length=100)
+    years_experience: int = Field(ge=0)
+    preferences: str = Field(max_length=2000)
+
+
+class ProposedAction(BaseModel):
+    action: str
+    reason: str
+    # Set by the server, never by the model. Nothing in this service executes actions.
+    requires_approval: Literal[True] = True
+
+
+class ToolCallTrace(BaseModel):
+    name: str
+    arguments: dict[str, Any]
+
+
+class AgentMeta(BaseModel):
+    model: str | None
+    total_tokens: int
+    total_cost_usd: float | None  # model calls only; None when the model has no known price
+    steps_used: int
+
+
+class JobFitOut(BaseModel):
+    posting_id: int
+    fit_summary: str
+    matched_skills: list[str]
+    missing_skills: list[str]
+    risks: list[str]
+    proposed_action: ProposedAction
+    trace: list[ToolCallTrace]  # in call order
+    meta: AgentMeta

@@ -5,7 +5,7 @@ Splitting compound items ("Go or Python") and translating is the prompt's job;
 doing it in code would break skill names that contain "or" or similar words.
 """
 
-from app.models import JobRequirements
+from app.models import JobRequirements, SkillGap
 
 # Keys are lowercase. Canonical names map to themselves so their casing is fixed too.
 ALIASES: dict[str, str] = {
@@ -43,3 +43,14 @@ def normalize_requirements(requirements: JobRequirements) -> JobRequirements:
     required = normalize_skills(requirements.required_skills)
     nice = normalize_skills(requirements.nice_to_have, exclude={s.lower() for s in required})
     return requirements.model_copy(update={"required_skills": required, "nice_to_have": nice})
+
+
+def compute_skill_gap(required_skills: list[str], profile_skills: list[str]) -> SkillGap:
+    """Split required skills into those the profile has and those it lacks, by exact
+    name after normalization. Keeps the order and spelling of the required list."""
+    profile = {s.lower() for s in normalize_skills(profile_skills)}
+    required = normalize_skills(required_skills)
+    return SkillGap(
+        matched=[s for s in required if s.lower() in profile],
+        missing=[s for s in required if s.lower() not in profile],
+    )
