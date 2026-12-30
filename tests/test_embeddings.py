@@ -73,6 +73,13 @@ def test_query_uses_query_input_type():
     assert stub.calls[0]["texts"] == ["python jobs in tel aviv"]
 
 
+def test_queries_share_one_request():
+    stub = StubVoyage()
+    vectors = make(stub).embed_queries(["one", "two"])
+    assert len(vectors) == 2
+    assert [(c["input_type"], c["texts"]) for c in stub.calls] == [("query", ["one", "two"])]
+
+
 def test_documents_are_batched_in_order():
     stub = StubVoyage()
     texts = [f"t{i}" for i in range(BATCH_SIZE * 2 + 5)]

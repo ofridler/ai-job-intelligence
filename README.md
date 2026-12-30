@@ -58,4 +58,8 @@ Results are best first, one per posting, with its closest chunk. Only `query` is
 `remote_policy` is an exact match. `max_years_experience` leaves out postings that do not
 state their years of experience.
 
+To score search against labelled queries (manual, makes a real Voyage call):
+`uv run python -m scripts.eval_retrieval`. Results are in
+[docs/retrieval-eval.md](docs/retrieval-eval.md).
+
 See [docs/architecture.md](docs/architecture.md) for design decisions and what comes next.

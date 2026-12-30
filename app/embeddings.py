@@ -56,7 +56,11 @@ class VoyageEmbeddingsClient:
         return vectors
 
     def embed_query(self, text: str) -> list[float]:
-        return self._embed([text], "query")[0]
+        return self.embed_queries([text])[0]
+
+    def embed_queries(self, texts: list[str]) -> list[list[float]]:
+        """Several queries in one request (at most BATCH_SIZE); used by the retrieval eval."""
+        return self._embed(texts, "query")
 
     def _embed(self, texts: list[str], input_type: InputType) -> list[list[float]]:
         if not texts:

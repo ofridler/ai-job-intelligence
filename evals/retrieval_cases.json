@@ -1,0 +1,56 @@
+[
+  {
+    "query": "someone to keep large-scale server software alive, even when it breaks at night",
+    "expected": ["FinCore"],
+    "reason": "Distributed systems with end-to-end ownership and on-call; no shared keywords."
+  },
+  {
+    "query": "making online shops look good and easy to use on phones",
+    "expected": ["ShopWave"],
+    "reason": "Responsive e-commerce interfaces, described without the posting's terms."
+  },
+  {
+    "query": "making a chatbot answer questions from a company's private files",
+    "expected": ["בנק דוגמה"],
+    "reason": "RAG over internal documents; English query, Hebrew posting."
+  },
+  {
+    "query": "פיתוח ממשקי משתמש לאתר קניות",
+    "expected": ["ShopWave"],
+    "reason": "UI for a shopping site; Hebrew query, English posting. Shares words with the bank posting."
+  },
+  {
+    "query": "מהנדס תשתיות לעיבוד תשלומים בקנה מידה גדול",
+    "expected": ["FinCore"],
+    "reason": "Distributed systems with a payments advantage. The bank is a tempting wrong answer."
+  },
+  {
+    "query": "מערכות RAG וחיפוש סמנטי בפייתון",
+    "expected": ["בנק דוגמה"],
+    "reason": "Easy baseline: the posting names RAG, semantic search and Python in Hebrew."
+  },
+  {
+    "query": "Python backend developer",
+    "expected": ["בנק דוגמה", "FinCore"],
+    "reason": "Both are Python backend roles. Python is the bank's main language; FinCore lists Java first."
+  },
+  {
+    "query": "cloud infrastructure and event streaming",
+    "remote_policy": "hybrid",
+    "expected": ["FinCore"],
+    "reason": "AWS, Kubernetes and Kafka. The bank also passes the filter but has neither."
+  },
+  {
+    "query": "senior server-side role",
+    "skill": "python",
+    "max_years_experience": 5,
+    "expected": ["בנק דוגמה"],
+    "reason": "FinCore asks for 6 years and ShopWave has no Python, so the filters decide."
+  },
+  {
+    "query": "עבודה מלאה מהבית",
+    "max_years_experience": 5,
+    "expected": ["ShopWave"],
+    "reason": "Fully remote. The bank passes the filter and is in Hebrew, but is hybrid."
+  }
+]
