@@ -1,3 +1,4 @@
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -7,7 +8,7 @@ from app.config import Settings, get_settings
 from app.embeddings import EMBEDDING_DIM, EmbeddingsRequestError
 from app.llm import LLMExtraction, LLMRequestError
 from app.main import app, get_embeddings_client, get_llm_client, get_repository
-from app.models import JobPostingIn, JobRequirements, LLMCallMeta
+from app.models import JobPostingIn, JobRequirements, JobSearchResult, LLMCallMeta, SearchFilters
 
 FAKE_REQUIREMENTS = JobRequirements(
     required_skills=["Python", "FastAPI"],
@@ -45,6 +46,7 @@ class FakeEmbeddingsClient:
     def __init__(self, fail: bool = False) -> None:
         self.fail = fail
         self.calls: list[tuple[str, list[str]]] = []
+        self.query_vector: list[float] | None = None  # set by search tests
 
     def _vector(self, text: str) -> list[float]:
         return [float(len(text.split()))] + [0.0] * (EMBEDDING_DIM - 1)
@@ -59,7 +61,17 @@ class FakeEmbeddingsClient:
         self.calls.append(("query", [text]))
         if self.fail:
             raise EmbeddingsRequestError("fake embeddings failure")
-        return self._vector(text)
+        return self.query_vector or self._vector(text)
+
+
+def cosine_similarity(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    return dot / (math.hypot(*a) * math.hypot(*b))
+
+
+def unit_vector(similarity: float) -> list[float]:
+    """A vector whose cosine similarity to unit_vector(1.0) is `similarity`."""
+    return [similarity, math.sqrt(1 - similarity**2)] + [0.0] * (EMBEDDING_DIM - 2)
 
 
 @dataclass
@@ -84,6 +96,46 @@ class InMemoryPostingRepository:
         posting_id = len(self.postings) + 1
         self.postings[posting_id] = StoredPosting(posting, requirements, chunks, embeddings)
         return posting_id
+
+    def search(
+        self, embedding: list[float], top_k: int, filters: SearchFilters
+    ) -> list[JobSearchResult]:
+        """Same contract as the SQL in PostgresPostingRepository.search."""
+        results = []
+        for posting_id, stored in self.postings.items():
+            req = stored.requirements
+            if filters.remote_policy is not None and req.remote_policy != filters.remote_policy:
+                continue
+            if filters.max_years_experience is not None and (
+                req.years_experience is None or req.years_experience > filters.max_years_experience
+            ):
+                continue
+            if filters.skill is not None and filters.skill.lower() not in {
+                s.lower() for s in req.required_skills
+            }:
+                continue
+            similarity, content = max(
+                (
+                    (cosine_similarity(embedding, vector), chunk)
+                    for chunk, vector in zip(stored.chunks, stored.embeddings, strict=True)
+                ),
+                key=lambda pair: pair[0],
+            )
+            results.append(
+                JobSearchResult(
+                    posting_id=posting_id,
+                    title=stored.posting.title,
+                    company=stored.posting.company,
+                    location=stored.posting.location,
+                    seniority=req.seniority,
+                    remote_policy=req.remote_policy,
+                    required_skills=req.required_skills,
+                    content=content,
+                    similarity=similarity,
+                )
+            )
+        results.sort(key=lambda r: (-r.similarity, r.posting_id))
+        return results[:top_k]
 
 
 @pytest.fixture

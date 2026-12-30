@@ -18,9 +18,16 @@ from app.embeddings import (
 )
 from app.llm import AnthropicLLMClient, LLMClient, LLMNotConfiguredError, LLMRequestError
 from app.logging_config import setup_logging
-from app.models import JobAnalysisOut, JobIngestOut, JobPostingIn
+from app.models import (
+    JobAnalysisOut,
+    JobIngestOut,
+    JobPostingIn,
+    JobSearchIn,
+    JobSearchOut,
+    SearchFilters,
+)
 from app.repository import PostgresPostingRepository, PostingRepository
-from app.skills import normalize_requirements
+from app.skills import normalize_requirements, normalize_skills
 
 settings = get_settings()
 setup_logging(settings.log_level)
@@ -165,3 +172,20 @@ def ingest_job(
     vectors = embeddings.embed_documents(chunks)
     posting_id = repository.save_posting(posting, requirements, chunks, vectors)
     return JobIngestOut(posting_id=posting_id, chunk_count=len(chunks), meta=extraction.meta)
+
+
+@app.post("/jobs/search", response_model=JobSearchOut)
+def search_jobs(
+    search: JobSearchIn,
+    embeddings: Annotated[EmbeddingsClient, Depends(get_embeddings_client)],
+    repository: Annotated[PostingRepository, Depends(get_repository)],
+) -> JobSearchOut:
+    # Stored skills went through the same aliases, so "k8s" must become "Kubernetes" here too.
+    skill = normalize_skills([search.skill])[0] if search.skill else None
+    filters = SearchFilters(
+        remote_policy=search.remote_policy,
+        max_years_experience=search.max_years_experience,
+        skill=skill,
+    )
+    vector = embeddings.embed_query(search.query)
+    return JobSearchOut(results=repository.search(vector, search.top_k, filters))

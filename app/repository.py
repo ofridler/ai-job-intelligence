@@ -5,8 +5,34 @@ from typing import Protocol
 import psycopg
 from pgvector import Vector
 from pgvector.psycopg import register_vector
+from psycopg.rows import class_row
 
-from app.models import JobPostingIn, JobRequirements
+from app.models import JobPostingIn, JobRequirements, JobSearchResult, SearchFilters
+
+# Filters run before ranking, and the ranking is exact. The HNSW index is not used:
+# it filters after its approximate scan, so a selective filter could return fewer
+# than top_k postings. A NULL years_experience never satisfies a maximum.
+_SEARCH_SQL = """
+WITH best_chunks AS (
+    SELECT DISTINCT ON (p.id)
+        p.id AS posting_id, p.title, p.company, p.location, p.seniority,
+        p.remote_policy, p.required_skills, c.content,
+        c.embedding <=> %(embedding)s AS distance
+    FROM job_postings p
+    JOIN job_chunks c ON c.posting_id = p.id
+    WHERE (%(remote_policy)s::text IS NULL OR p.remote_policy = %(remote_policy)s::text)
+      AND (%(max_years)s::bigint IS NULL OR p.years_experience <= %(max_years)s::bigint)
+      AND (%(skill)s::text IS NULL OR EXISTS (
+          SELECT 1 FROM unnest(p.required_skills) AS s WHERE lower(s) = lower(%(skill)s::text)
+      ))
+    ORDER BY p.id, distance, c.chunk_index
+)
+SELECT posting_id, title, company, location, seniority, remote_policy,
+       required_skills, content, 1 - distance AS similarity
+FROM best_chunks
+ORDER BY distance, posting_id
+LIMIT %(top_k)s
+"""
 
 
 class PostingRepository(Protocol):
@@ -17,6 +43,12 @@ class PostingRepository(Protocol):
         chunks: list[str],
         embeddings: list[list[float]],
     ) -> int: ...
+
+    def search(
+        self, embedding: list[float], top_k: int, filters: SearchFilters
+    ) -> list[JobSearchResult]:
+        """Postings that pass the filters, each with its closest chunk, best first."""
+        ...
 
 
 class PostgresPostingRepository:
@@ -79,3 +111,19 @@ class PostgresPostingRepository:
                 ],
             )
         return posting_id
+
+    def search(
+        self, embedding: list[float], top_k: int, filters: SearchFilters
+    ) -> list[JobSearchResult]:
+        with self.connect() as conn, conn.cursor(row_factory=class_row(JobSearchResult)) as cur:
+            cur.execute(
+                _SEARCH_SQL,
+                {
+                    "embedding": Vector(embedding),
+                    "remote_policy": filters.remote_policy,
+                    "max_years": filters.max_years_experience,
+                    "skill": filters.skill,
+                    "top_k": top_k,
+                },
+            )
+            return cur.fetchall()

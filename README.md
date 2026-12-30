@@ -18,6 +18,44 @@ docker compose down                       # stop (data kept)
 docker compose down -v                    # stop and delete the data volume
 ```
 
-`POST /jobs/ingest` also needs `EMBEDDING_API_KEY` (Voyage) in `.env`; see `.env.example`.
+`POST /jobs/ingest` and `POST /jobs/search` also need `EMBEDDING_API_KEY` (Voyage) in `.env`; see `.env.example`.
+
+## Search
+Find ingested postings by meaning, optionally narrowed by filters:
+
+```sh
+curl -X POST http://localhost:8000/jobs/search \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "backend role building data pipelines",
+    "top_k": 3,
+    "remote_policy": "remote",
+    "max_years_experience": 5,
+    "skill": "python"
+  }'
+```
+
+```json
+{
+  "results": [
+    {
+      "posting_id": 12,
+      "title": "Backend Engineer",
+      "company": "Acme",
+      "location": "Tel Aviv",
+      "seniority": "mid",
+      "remote_policy": "remote",
+      "required_skills": ["Python", "PostgreSQL"],
+      "content": "You will build and run our ingestion pipelines...",
+      "similarity": 0.71
+    }
+  ]
+}
+```
+
+Results are best first, one per posting, with its closest chunk. Only `query` is required;
+`top_k` defaults to 5 (max 50). `skill` matches a whole required skill, ignoring case.
+`remote_policy` is an exact match. `max_years_experience` leaves out postings that do not
+state their years of experience.
 
 See [docs/architecture.md](docs/architecture.md) for design decisions and what comes next.

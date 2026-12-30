@@ -4,7 +4,7 @@
 ai-job-intelligence will become a service that ingests job postings and uses LLMs to
 extract structure, compare postings and answer questions about the job market.
 
-Today: `GET /health`, `POST /jobs/analyze` and `POST /jobs/ingest`. The analyze endpoint validates a posting,
+Today: `GET /health`, `POST /jobs/analyze`, `POST /jobs/ingest` and `POST /jobs/search`. The analyze endpoint validates a posting,
 asks Claude (Haiku 5.5 by default) to extract its requirements, and returns them with
 call metadata: model, tokens, cost, latency and attempts.
 
@@ -38,7 +38,7 @@ call metadata: model, tokens, cost, latency and attempts.
   every call and returned in `meta`. Unknown models report `null` rather than a guess.
 - **Storage for RAG: Postgres + pgvector, plain SQL.** `POST /jobs/ingest` extracts and
   normalizes requirements, chunks the description, embeds the chunks with Voyage
-  (`voyage-4-lite`, 1024 dims, `input_type="document"`; queries will use `"query"`) and
+  (`voyage-4-lite`, 1024 dims, `input_type="document"`; queries use `"query"`) and
   stores posting and chunks in one transaction. All upstream calls run before the
   transaction, so a failure stores nothing. One database holds both the structured
   fields and the vectors, so filters and similarity search can join. Schema is
@@ -48,14 +48,19 @@ call metadata: model, tokens, cost, latency and attempts.
   most postings fit in one or two chunks. Embeddings sit behind an `EmbeddingsClient`
   protocol, like the LLM; tests use fakes and an in-memory repository, and DB tests are
   marked `integration` and skipped when no database is reachable (CI has none yet).
+- **Search: SQL filters, then exact ranking.** `POST /jobs/search` embeds the query, filters
+  `job_postings`, and ranks the remaining chunks by cosine distance, keeping each posting's
+  best chunk. The scan is exact and does not use the HNSW index, which filters after its
+  approximate scan and so could return fewer than `top_k` postings. Cost grows with the number of
+  chunks that pass the filters; revisit (pgvector iterative scans) when it gets slow. Postings with
+  unknown years are left out when a maximum is given. There is no keyword ranking yet.
 - **CI gates.** GitHub Actions runs ruff check, ruff format --check, mypy (on `app/`,
   `disallow_untyped_defs`) and pytest on every push to main and every PR. Every change
   needs a passing test.
 
 ## What comes next
 1. **Richer extraction:** salary, location details and more fields, measured by evals.
-2. **RAG retrieval:** search chunks with `embed_query` and answer questions grounded in
-   them; then a Postgres service in CI so integration tests run there.
+2. **RAG answers:** answer questions grounded in the chunks that search returns; then a Postgres service in CI so integration tests run there.
 3. **Agent + MCP:** an agent that uses retrieval and analysis as tools, exposed over MCP.
 4. **Evals:** a labelled set of postings and automated checks on extraction quality,
    run in CI before model or prompt changes ship.

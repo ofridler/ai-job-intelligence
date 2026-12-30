@@ -11,10 +11,10 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.main import app, get_repository
-from app.models import JobPostingIn
+from app.models import JobPostingIn, JobRequirements, SearchFilters
 from app.repository import PostgresPostingRepository
 from scripts.apply_schema import apply_schema
-from tests.conftest import FAKE_REQUIREMENTS
+from tests.conftest import FAKE_REQUIREMENTS, unit_vector
 
 pytestmark = pytest.mark.integration
 
@@ -108,3 +108,77 @@ def test_mismatched_chunks_store_nothing(pg_repo):
             "SELECT count(*) FROM job_postings WHERE title = %s", ("Integration Test Posting",)
         ).fetchone()
     assert count == (0,)
+
+
+# A label no real posting has, so rows already in the dev database never match.
+SEARCH_POLICY = "integration-test-policy"
+
+
+def _save(repo, similarities, *, years=3, skills=("Python",), policy=SEARCH_POLICY):
+    """Store a posting with one chunk per similarity to the query unit_vector(1.0)."""
+    return repo.save_posting(
+        JobPostingIn(title="Integration Test Posting", company="Acme", description="x" * 60),
+        JobRequirements(
+            required_skills=list(skills),
+            nice_to_have=[],
+            years_experience=years,
+            seniority="mid",
+            remote_policy=policy,
+        ),
+        [f"chunk {s}" for s in similarities],
+        [unit_vector(s) for s in similarities],
+    )
+
+
+def _search(repo, top_k=50, **filters):
+    return repo.search(
+        unit_vector(1.0), top_k, SearchFilters(**{"remote_policy": SEARCH_POLICY, **filters})
+    )
+
+
+def test_search_ranks_dedupes_and_limits(pg_repo):
+    low = _save(pg_repo, [0.1, 0.3])
+    high = _save(pg_repo, [0.2, 0.9, 0.8])
+    middle = _save(pg_repo, [0.5])
+
+    results = _search(pg_repo)
+    assert [r.posting_id for r in results] == [high, middle, low]
+    assert [r.content for r in results] == ["chunk 0.9", "chunk 0.5", "chunk 0.3"]
+    assert [r.similarity for r in results] == pytest.approx([0.9, 0.5, 0.3], abs=1e-5)
+    assert results[0].model_dump(exclude={"posting_id", "content", "similarity"}) == {
+        "title": "Integration Test Posting",
+        "company": "Acme",
+        "location": None,
+        "seniority": "mid",
+        "remote_policy": SEARCH_POLICY,
+        "required_skills": ["Python"],
+    }
+    assert [r.posting_id for r in _search(pg_repo, top_k=2)] == [high, middle]
+
+
+def test_search_filters(pg_repo):
+    junior = _save(pg_repo, [0.5], years=2, skills=["Python", "PostgreSQL"])
+    senior = _save(pg_repo, [0.9], years=8, skills=["JavaScript"])
+    unknown = _save(pg_repo, [0.8], years=None, skills=["Java"])
+    other = _save(pg_repo, [0.95], policy="integration-test-other")
+
+    def ids(**filters):
+        return [r.posting_id for r in _search(pg_repo, **filters)]
+
+    assert ids() == [senior, unknown, junior]
+    assert ids(remote_policy="integration-test-other") == [other]
+    assert ids(max_years_experience=2) == [junior]
+    assert ids(max_years_experience=8) == [senior, junior]
+    assert ids(skill="postgresql") == [junior]
+    assert ids(skill="JAVA") == [unknown]
+    assert ids(skill="PYTHON", max_years_experience=1) == []
+    # Filters apply before the limit: the best overall match must not use up the slot.
+    assert ids(max_years_experience=2, top_k=1) == [junior]
+
+
+def test_search_without_filters_runs(pg_repo):
+    # Every parameter is NULL here. Real rows may match too, so only check the shape.
+    _save(pg_repo, [1.0])
+    results = pg_repo.search(unit_vector(1.0), 1, SearchFilters())
+    assert len(results) == 1
+    assert results[0].similarity == pytest.approx(1.0, abs=1e-5)
