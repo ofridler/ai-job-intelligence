@@ -63,12 +63,17 @@ class PostgresPostingRepository:
     """Connects per call (no pool yet), so no connection is held while the
     LLM and embeddings calls run. Posting and chunks commit together or not at all."""
 
-    def __init__(self, database_url: str, connect_timeout: int = 5) -> None:
+    def __init__(
+        self, database_url: str, connect_timeout: int = 5, read_only: bool = False
+    ) -> None:
         self._database_url = database_url
         self._connect_timeout = connect_timeout
+        self._read_only = read_only  # Postgres itself then rejects every write
 
     def connect(self) -> psycopg.Connection:
         conn = psycopg.connect(self._database_url, connect_timeout=self._connect_timeout)
+        if self._read_only:
+            conn.read_only = True  # must be set before the first query
         register_vector(conn)
         return conn
 

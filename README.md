@@ -77,6 +77,33 @@ The response has `fit_summary`, `matched_skills`, `missing_skills`, `risks`, `pr
 The proposed action is only text with `requires_approval: true`: the service never executes it.
 Needs both API keys. The agent stops with `502 agent_max_steps_exceeded` after 6 model calls.
 
+## MCP server
+`app/mcp_server.py` gives MCP clients, such as Claude Code, read-only access to the stored
+postings over stdio:
+
+- `search_jobs(query, top_k=5, remote_policy=None, skill=None)`: find postings by meaning
+  (`top_k` up to 10). Needs `EMBEDDING_API_KEY`, and each call makes one Voyage request.
+- `get_posting(posting_id)`: read one posting in full. Needs only the database.
+
+Register it in Claude Code from this repo's folder (checked with Claude Code 2.1.358). If your
+clone is elsewhere, change the path:
+
+```sh
+claude mcp add job-search -- uv run --directory /home/ubuntu/projects/ai-job-intelligence python -m app.mcp_server
+```
+
+This uses the default `local` scope: only you, only in this project. To have it in all your
+projects, put `--scope user` before `job-search`. The server reads keys and the database URL from
+this repo's `.env`, so do not pass them with `--env`.
+
+```sh
+claude mcp get job-search       # show the entry and check that it connects
+claude mcp remove job-search    # unregister
+```
+
+Start a new Claude Code session after registering, and use `/mcp` there to see its status. The
+database must be running. Logs go to stderr, because stdout carries the protocol.
+
 ## Search evaluation
 To score search against labelled queries (manual, makes a real Voyage call):
 `uv run python -m scripts.eval_retrieval`. Results are in

@@ -5,7 +5,7 @@ ai-job-intelligence will become a service that ingests job postings and uses LLM
 extract structure, compare postings and answer questions about the job market.
 
 Today: `GET /health`, `POST /jobs/analyze`, `POST /jobs/ingest`, `POST /jobs/search` and
-`POST /agent/job-fit`. The analyze endpoint validates a posting,
+`POST /agent/job-fit`, plus an MCP server for search. The analyze endpoint validates a posting,
 asks Claude (Haiku 5.5 by default) to extract its requirements, and returns them with
 call metadata: model, tokens, cost, latency and attempts.
 
@@ -65,6 +65,14 @@ call metadata: model, tokens, cost, latency and attempts.
     sets `requires_approval`. That also limits what instructions hidden in a posting can do.
   - Extraction and agent calls share one retry, timeout and cost path in `app/llm.py`. There is no
     cap on the whole run, so the worst case is 6 steps of 60s each.
+- **MCP server: separate process, read-only.** `app/mcp_server.py` exposes `search_jobs` (the same
+  code as `/jobs/search`) and `get_posting` over stdio. `app/dependencies.py` holds the client setup
+  it shares with the API, because importing `app.main` would send logs to stdout, which carries the
+  protocol.
+  - Its database sessions are read-only, so Postgres itself rejects writes.
+  - Every failure becomes a fixed message, and logs get only the error type. psycopg quotes a
+    malformed database URL, password included, so exception text is never passed on.
+  - `top_k` stops at 10 (50 over HTTP), because results go into a model's context.
 - **CI gates.** GitHub Actions runs ruff check, ruff format --check, mypy (on `app/`,
   `disallow_untyped_defs`) and pytest on every push to main and every PR. Every change
   needs a passing test.
@@ -72,8 +80,7 @@ call metadata: model, tokens, cost, latency and attempts.
 ## What comes next
 1. **Richer extraction:** salary, location details and more fields, measured by evals.
 2. **RAG answers:** answer questions grounded in the chunks that search returns; then a Postgres service in CI so integration tests run there.
-3. **MCP:** expose search and the job-fit agent's tools over MCP.
-4. **Evals:** a labelled set of postings and automated checks on extraction quality,
+3. **Evals:** a labelled set of postings and automated checks on extraction quality,
    run in CI before model or prompt changes ship.
 
 ## Deliberately not built yet

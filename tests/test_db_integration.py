@@ -203,3 +203,16 @@ def test_get_posting_returns_the_stored_record(pg_repo):
         },
     }
     assert pg_repo.get_posting(2**40) is None
+
+
+def test_read_only_repository_reads_but_cannot_write(pg_repo, database_url):
+    posting = JobPostingIn(title="Integration Test Posting", company="Acme", description="x" * 60)
+    vector = unit_vector(1.0)
+    posting_id = pg_repo.save_posting(posting, FAKE_REQUIREMENTS, ["chunk"], [vector])
+
+    read_only = PostgresPostingRepository(database_url, read_only=True)
+    stored = read_only.get_posting(posting_id)
+    assert stored is not None and stored.title == posting.title
+    assert read_only.search(vector, 1, SearchFilters())
+    with pytest.raises(psycopg.errors.ReadOnlySqlTransaction):
+        read_only.save_posting(posting, FAKE_REQUIREMENTS, ["chunk"], [vector])

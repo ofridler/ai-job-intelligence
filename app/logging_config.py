@@ -2,6 +2,7 @@ import json
 import logging
 import sys
 from datetime import UTC, datetime
+from typing import TextIO
 
 # Attributes every LogRecord has; anything else was passed via `extra=`.
 _STANDARD_ATTRS = set(logging.LogRecord("", 0, "", 0, "", None, None).__dict__) | {
@@ -27,11 +28,12 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(entry, default=str)
 
 
-def setup_logging(level: str) -> None:
+def setup_logging(level: str, stream: TextIO | None = None) -> None:
+    """Send JSON logs to `stream`, stdout by default. The MCP server must pass stderr."""
     logger = logging.getLogger("app")
     logger.setLevel(level.upper())
     logger.handlers.clear()
-    handler = logging.StreamHandler(sys.stdout)
+    handler = logging.StreamHandler(stream or sys.stdout)
     handler.setFormatter(JsonFormatter())
     logger.addHandler(handler)
     logger.propagate = False

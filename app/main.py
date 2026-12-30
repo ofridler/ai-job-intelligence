@@ -16,11 +16,11 @@ from app.agent import (
 )
 from app.chunking import chunk_words
 from app.config import Settings, get_settings
+from app.dependencies import get_embeddings_client, get_repository
 from app.embeddings import (
     EmbeddingsClient,
     EmbeddingsNotConfiguredError,
     EmbeddingsRequestError,
-    VoyageEmbeddingsClient,
 )
 from app.llm import (
     AgentLLM,
@@ -39,7 +39,7 @@ from app.models import (
     JobSearchIn,
     JobSearchOut,
 )
-from app.repository import PostgresPostingRepository, PostingRepository
+from app.repository import PostingRepository
 from app.search import search_postings
 from app.skills import normalize_requirements
 
@@ -156,23 +156,6 @@ def get_llm_client(settings: Annotated[Settings, Depends(get_settings)]) -> LLMC
 
 def get_agent_llm(settings: Annotated[Settings, Depends(get_settings)]) -> AgentLLM:
     return _configured_llm(settings)
-
-
-@lru_cache
-def _voyage_client(api_key: str, model: str) -> VoyageEmbeddingsClient:
-    return VoyageEmbeddingsClient(api_key=api_key, model=model)
-
-
-def get_embeddings_client(
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> EmbeddingsClient:
-    if settings.embedding_api_key is None or not settings.embedding_api_key.get_secret_value():
-        raise EmbeddingsNotConfiguredError("embeddings API key is not configured")
-    return _voyage_client(settings.embedding_api_key.get_secret_value(), settings.embedding_model)
-
-
-def get_repository(settings: Annotated[Settings, Depends(get_settings)]) -> PostingRepository:
-    return PostgresPostingRepository(settings.database_url.get_secret_value())
 
 
 @app.get("/health")
